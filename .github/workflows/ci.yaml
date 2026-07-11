@@ -1,0 +1,241 @@
+name: CI
+
+on:
+  pull_request:
+    branches:
+    - '*'
+  push:
+    branches:
+    - main
+    - dev
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number) || 'release-latest' }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  all:
+    name: Test and lint (${{ matrix.platform }})
+
+    strategy:
+      matrix:
+        include:
+        - os: ubuntu-latest
+          platform: linux
+        - os: macos-latest
+          platform: darwin
+        - os: windows-latest
+          platform: windows
+
+    runs-on: ${{matrix.os}}
+
+    env:
+      RUSTFLAGS: --deny warnings
+
+    steps:
+    - uses: actions/checkout@v6
+
+    - name: Install Rust Toolchain Components
+      uses: dtolnay/rust-toolchain@stable
+
+    - uses: Swatinem/rust-cache@v2
+
+    - name: Test
+      run: cargo test --all
+
+    - name: Clippy
+      run: cargo clippy --all --all-targets
+
+    - name: Format
+      run: cargo fmt --all --check
+
+  build-release:
+    name: Build release (${{ matrix.platform }} / ${{ matrix.arch }})
+    if: github.event_name != 'pull_request'
+    needs: all
+    permissions:
+      contents: read
+
+    strategy:
+      matrix:
+        include:
+        - target: aarch64-unknown-linux-musl
+          os: ubuntu-latest
+          platform: linux
+          arch: arm64
+          use-cross: true
+          android_abi: ""
+        - target: aarch64-apple-darwin
+          os: macos-14
+          platform: darwin
+          arch: arm64
+          use-cross: false
+          android_abi: ""
+        - target: aarch64-pc-windows-msvc
+          os: windows-latest
+          platform: windows
+          arch: arm64
+          use-cross: true
+          android_abi: ""
+        - target: x86_64-apple-darwin
+          os: macos-15-intel
+          platform: darwin
+          arch: amd64
+          use-cross: false
+          android_abi: ""
+        - target: x86_64-pc-windows-msvc
+          os: windows-latest
+          platform: windows
+          arch: amd64
+          use-cross: false
+          android_abi: ""
+        - target: x86_64-unknown-linux-musl
+          os: ubuntu-latest
+          platform: linux
+          arch: amd64
+          use-cross: true
+          android_abi: ""
+        - target: aarch64-linux-android
+          os: ubuntu-latest
+          platform: android
+          arch: arm64-v8a
+          android_abi: arm64-v8a
+          use-cross: false
+        - target: i686-linux-android
+          os: ubuntu-latest
+          platform: android
+          arch: x86
+          android_abi: x86
+          use-cross: false
+
+    runs-on: ${{ matrix.os }}
+    env:
+      BUILD_CMD: cargo
+
+    steps:
+    - uses: actions/checkout@v6
+
+    - name: Install Rust Toolchain Components
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: ${{ matrix.target }}
+
+    - name: Install cross
+      if: matrix.use-cross
+      uses: taiki-e/install-action@v2
+      with:
+        tool: cross
+
+    - name: Set up Android NDK
+      if: matrix.android_abi
+      uses: nttld/setup-ndk@v1
+      with:
+        ndk-version: r27d
+
+    - name: Install cargo-ndk
+      if: matrix.android_abi
+      uses: taiki-e/install-action@v2
+      with:
+        tool: cargo-ndk
+
+    - name: Use cross
+      if: matrix.use-cross
+      shell: bash
+      run: echo "BUILD_CMD=cross" >> $GITHUB_ENV
+
+    - name: Build
+      if: ${{ !matrix.android_abi }}
+      shell: bash
+      run: $BUILD_CMD build --locked --release --target=${{ matrix.target }}
+
+    - name: Build Android
+      if: matrix.android_abi
+      shell: bash
+      env:
+        CARGO_NDK_PLATFORM: 24
+      run: cargo ndk -t ${{ matrix.android_abi }} build --locked --release
+
+    - name: Build Archive
+      id: package
+      shell: bash
+      env:
+        PLATFORM: ${{ matrix.platform }}
+        ARCH: ${{ matrix.arch }}
+      run: |
+        set -euxo pipefail
+
+        bin=${GITHUB_REPOSITORY##*/}
+        dist_dir=dist
+        name=${bin}_${PLATFORM}_${ARCH}
+        executable=target/${{ matrix.target }}/release/$bin
+        packaged_bin=$bin
+
+        if [[ "$RUNNER_OS" == "Windows" ]]; then
+          executable=$executable.exe
+          packaged_bin=$packaged_bin.exe
+        fi
+
+        mkdir "$dist_dir"
+        cp "$executable" "$dist_dir/$packaged_bin"
+        cd "$dist_dir"
+
+        if [[ "$RUNNER_OS" == "Windows" ]]; then
+          archive=${name}.zip
+          7z a "$archive" "$packaged_bin"
+        else
+          archive=${name}.tar.gz
+          tar -czf "$archive" "$packaged_bin"
+        fi
+        echo "archive=dist/$archive" >> "$GITHUB_OUTPUT"
+
+        if [[ "$RUNNER_OS" == "Windows" ]]; then
+          hash=$(certutil.exe -hashfile "$archive" SHA256 | awk 'NR == 2 { gsub(/ /, ""); print tolower($0) }')
+          printf '%s  %s\n' "$hash" "$archive" > "$archive.sha256"
+        else
+          shasum -a 256 "$archive" > "$archive.sha256"
+        fi
+        echo "checksum=dist/$archive.sha256" >> "$GITHUB_OUTPUT"
+
+    - name: Upload Archive
+      uses: actions/upload-artifact@v4
+      with:
+        name: release-${{ matrix.platform }}-${{ matrix.arch }}
+        path: |
+          ${{ steps.package.outputs.archive }}
+          ${{ steps.package.outputs.checksum }}
+        if-no-files-found: error
+
+  publish-release:
+    name: Publish latest release
+    if: github.event_name != 'pull_request'
+    needs: build-release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+    - uses: actions/checkout@v6
+
+    - name: Download Archives
+      uses: actions/download-artifact@v4
+      with:
+        path: dist
+        pattern: release-*
+        merge-multiple: true
+
+    - name: Replace Latest Release
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        if gh release view Latest --json id --jq .id; then
+          gh release delete Latest --yes --cleanup-tag
+        fi
+        if gh api --silent repos/$GITHUB_REPOSITORY/git/ref/tags/Latest; then
+          gh api --method DELETE --silent repos/$GITHUB_REPOSITORY/git/refs/tags/Latest
+        fi
+        gh release create Latest dist/* --title Latest --target $GITHUB_SHA --latest
