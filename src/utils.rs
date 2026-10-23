@@ -1,4 +1,6 @@
-use anyhow::{anyhow, Context, Result};
+#[cfg(feature = "tls")]
+use anyhow::Context;
+use anyhow::{anyhow, Result};
 
 #[cfg(feature = "tls")]
 use rustls_pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};

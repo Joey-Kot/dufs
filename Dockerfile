@@ -1,10 +1,12 @@
 FROM --platform=linux/amd64 messense/rust-musl-cross:x86_64-musl AS amd64
 COPY . .
-RUN cargo install --path . --root /
+RUN rustup toolchain install 1.99.1 --profile minimal --target x86_64-unknown-linux-musl \
+    && cargo +1.99.1 install --locked --path . --root /
 
 FROM --platform=linux/amd64 messense/rust-musl-cross:aarch64-musl AS arm64
 COPY . .
-RUN cargo install --path . --root /
+RUN rustup toolchain install 1.99.1 --profile minimal --target aarch64-unknown-linux-musl \
+    && cargo +1.99.1 install --locked --path . --root /
 
 FROM ${TARGETARCH} AS builder
 
