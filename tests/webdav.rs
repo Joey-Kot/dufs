@@ -280,7 +280,12 @@ fn copy_existing_destination_not_allow_delete(
 }
 
 #[rstest]
-fn copy_replaces_destination_properties(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
+#[case::copy("COPY")]
+#[case::move_file("MOVE")]
+fn replacing_a_destination_clears_its_properties(
+    #[with(&["-A"])] server: TestServer,
+    #[case] method: &str,
+) -> Result<(), Error> {
     let destination = format!("{}index.html", server.url());
     let body = r#"<D:propertyupdate xmlns:D="DAV:" xmlns:Z="urn:dufs:test"><D:set><D:prop><Z:color>blue</Z:color></D:prop></D:set></D:propertyupdate>"#;
     let resp = fetch!(b"PROPPATCH", &destination)
@@ -288,7 +293,7 @@ fn copy_replaces_destination_properties(#[with(&["-A"])] server: TestServer) -> 
         .send()?;
     assert_eq!(resp.status(), 207);
 
-    let resp = fetch!(b"COPY", format!("{}test.html", server.url()))
+    let resp = fetch!(method.as_bytes(), format!("{}test.html", server.url()))
         .header("Destination", &destination)
         .send()?;
     assert_eq!(resp.status(), 204);
@@ -309,12 +314,16 @@ fn copy_not_allow_upload(server: TestServer) -> Result<(), Error> {
 }
 
 #[rstest]
-fn copy_file_404(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
+fn copy_and_move_require_an_existing_source(
+    #[with(&["-A"])] server: TestServer,
+) -> Result<(), Error> {
     let new_url = format!("{}test2.html", server.url());
-    let resp = fetch!(b"COPY", format!("{}404", server.url()))
-        .header("Destination", &new_url)
-        .send()?;
-    assert_eq!(resp.status(), 404);
+    for method in ["COPY", "MOVE"] {
+        let resp = fetch!(method.as_bytes(), format!("{}404", server.url()))
+            .header("Destination", &new_url)
+            .send()?;
+        assert_eq!(resp.status(), 404, "{method}");
+    }
     Ok(())
 }
 
@@ -334,62 +343,15 @@ fn move_file(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
 }
 
 #[rstest]
-fn move_replaces_destination_properties(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
-    let destination = format!("{}index.html", server.url());
-    let body = r#"<D:propertyupdate xmlns:D="DAV:" xmlns:Z="urn:dufs:test"><D:set><D:prop><Z:color>blue</Z:color></D:prop></D:set></D:propertyupdate>"#;
-    let resp = fetch!(b"PROPPATCH", &destination)
-        .body(body.to_string())
-        .send()?;
-    assert_eq!(resp.status(), 207);
-
-    let resp = fetch!(b"MOVE", format!("{}test.html", server.url()))
-        .header("Destination", &destination)
-        .send()?;
-    assert_eq!(resp.status(), 204);
-    let resp = fetch!(b"PROPFIND", destination).send()?;
-    assert_eq!(resp.status(), 207);
-    assert!(!resp.text()?.contains("urn:dufs:test"));
-    Ok(())
-}
-
-#[rstest]
-fn move_not_allow_upload(#[with(&["--allow-delete"])] server: TestServer) -> Result<(), Error> {
+#[case::missing_upload(server(&["--allow-delete"]))]
+#[case::missing_delete(server(&["--allow-upload"]))]
+fn move_requires_upload_and_delete(#[case] server: TestServer) -> Result<(), Error> {
     let origin_url = format!("{}test.html", server.url());
     let new_url = format!("{}test2.html", server.url());
     let resp = fetch!(b"MOVE", &origin_url)
         .header("Destination", &new_url)
         .send()?;
     assert_eq!(resp.status(), 403);
-    Ok(())
-}
-
-#[rstest]
-fn move_not_allow_delete(#[with(&["--allow-upload"])] server: TestServer) -> Result<(), Error> {
-    let origin_url = format!("{}test.html", server.url());
-    let new_url = format!("{}test2.html", server.url());
-    let resp = fetch!(b"MOVE", &origin_url)
-        .header("Destination", &new_url)
-        .send()?;
-    assert_eq!(resp.status(), 403);
-    Ok(())
-}
-
-#[rstest]
-fn move_file_404(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
-    let new_url = format!("{}test2.html", server.url());
-    let resp = fetch!(b"MOVE", format!("{}404", server.url()))
-        .header("Destination", &new_url)
-        .send()?;
-    assert_eq!(resp.status(), 404);
-    Ok(())
-}
-
-#[rstest]
-fn lock_file(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
-    let resp = fetch!(b"LOCK", format!("{}test.html", server.url())).send()?;
-    assert_eq!(resp.status(), 200);
-    let body = resp.text()?;
-    assert!(body.contains("<D:href>/test.html</D:href>"));
     Ok(())
 }
 
@@ -432,6 +394,7 @@ fn lock_blocks_writes_until_released(#[with(&["-A"])] server: TestServer) -> Res
         .ok_or_else(|| std::io::Error::other("missing lock token"))?
         .to_str()?
         .to_string();
+    assert!(resp.text()?.contains("<D:href>/test.html</D:href>"));
 
     let resp = fetch!(b"PUT", &url).body(b"locked".to_vec()).send()?;
     assert_eq!(resp.status(), 423);
@@ -481,21 +444,6 @@ fn multiple_lock_tokens_authorize_collection_delete(
 fn lock_file_404(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
     let resp = fetch!(b"LOCK", format!("{}404", server.url())).send()?;
     assert_eq!(resp.status(), 404);
-    Ok(())
-}
-
-#[rstest]
-fn unlock_file(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
-    let url = format!("{}test.html", server.url());
-    let resp = fetch!(b"LOCK", &url).send()?;
-    let token = resp
-        .headers()
-        .get("lock-token")
-        .ok_or_else(|| std::io::Error::other("missing lock token"))?
-        .to_str()?
-        .to_string();
-    let resp = fetch!(b"UNLOCK", &url).header("Lock-Token", token).send()?;
-    assert_eq!(resp.status(), 204);
     Ok(())
 }
 

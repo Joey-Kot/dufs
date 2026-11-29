@@ -83,13 +83,14 @@ pub(super) fn preserve(original: &fs::File, staged: &fs::File) -> io::Result<()>
     use windows_sys::Win32::{
         Foundation::{LocalFree, ERROR_SUCCESS},
         Security::{
+            AclSizeInformation,
             Authorization::{GetSecurityInfo, SetSecurityInfo, SE_FILE_OBJECT},
-            EqualSid, GetSecurityDescriptorControl, ACL, DACL_SECURITY_INFORMATION,
-            GROUP_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
-            PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
-            UNPROTECTED_DACL_SECURITY_INFORMATION,
+            EqualSid, GetAclInformation, GetSecurityDescriptorControl, ACL, ACL_SIZE_INFORMATION,
+            DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+            PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PRESENT,
+            SE_DACL_PROTECTED, UNPROTECTED_DACL_SECURITY_INFORMATION,
         },
-        Storage::FileSystem::{WRITE_DAC, WRITE_OWNER},
+        Storage::FileSystem::{FILE_READ_ATTRIBUTES, READ_CONTROL, WRITE_DAC, WRITE_OWNER},
     };
 
     struct Security {
@@ -97,6 +98,10 @@ pub(super) fn preserve(original: &fs::File, staged: &fs::File) -> io::Result<()>
         owner: PSID,
         group: PSID,
         acl: *mut ACL,
+        control: u16,
+    }
+    fn same_sid(a: PSID, b: PSID) -> bool {
+        a == b || (!a.is_null() && !b.is_null() && unsafe { EqualSid(a, b) } != 0)
     }
     impl Security {
         fn read(file: &fs::File) -> io::Result<Self> {
@@ -105,6 +110,7 @@ pub(super) fn preserve(original: &fs::File, staged: &fs::File) -> io::Result<()>
                 owner: ptr::null_mut(),
                 group: ptr::null_mut(),
                 acl: ptr::null_mut(),
+                control: 0,
             };
             // All returned pointers other than descriptor borrow the single allocation.
             let status = unsafe {
@@ -124,7 +130,48 @@ pub(super) fn preserve(original: &fs::File, staged: &fs::File) -> io::Result<()>
             if status != ERROR_SUCCESS {
                 return Err(io::Error::from_raw_os_error(status as i32));
             }
+            let mut revision = 0;
+            if unsafe {
+                GetSecurityDescriptorControl(info.descriptor, &mut info.control, &mut revision)
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
             Ok(info)
+        }
+
+        fn entries(&self) -> io::Result<Option<&[u8]>> {
+            if self.acl.is_null() {
+                return Ok(None);
+            }
+            let mut size = ACL_SIZE_INFORMATION::default();
+            // Compare the ordered ACEs. The ACL header can include unused capacity.
+            unsafe {
+                if GetAclInformation(
+                    self.acl,
+                    ptr::from_mut(&mut size).cast(),
+                    size_of::<ACL_SIZE_INFORMATION>() as u32,
+                    AclSizeInformation,
+                ) == 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                let len = (size.AclBytesInUse as usize)
+                    .checked_sub(size_of::<ACL>())
+                    .ok_or(io::ErrorKind::InvalidData)?;
+                Ok(Some(std::slice::from_raw_parts(
+                    self.acl.add(1).cast(),
+                    len,
+                )))
+            }
+        }
+
+        fn matches(&self, other: &Self) -> io::Result<bool> {
+            let mask = SE_DACL_PRESENT | SE_DACL_PROTECTED;
+            Ok(same_sid(self.owner, other.owner)
+                && same_sid(self.group, other.group)
+                && self.control & mask == other.control & mask
+                && self.entries()? == other.entries()?)
         }
     }
     impl Drop for Security {
@@ -138,34 +185,34 @@ pub(super) fn preserve(original: &fs::File, staged: &fs::File) -> io::Result<()>
 
     let source = Security::read(original)?;
     let current = Security::read(staged)?;
+    if source.matches(&current)? {
+        return Ok(());
+    }
     let mut flags = DACL_SECURITY_INFORMATION;
-    let (mut control, mut revision) = (0, 0);
     // Copy the descriptor before the atomic rename. A failure can be retried
     // without changing the original file or discarding the uploaded bytes.
     unsafe {
-        if GetSecurityDescriptorControl(source.descriptor, &mut control, &mut revision) == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        flags |= if control & SE_DACL_PROTECTED != 0 {
+        flags |= if source.control & SE_DACL_PROTECTED != 0 {
             PROTECTED_DACL_SECURITY_INFORMATION
         } else {
             UNPROTECTED_DACL_SECURITY_INFORMATION
         };
         let mut owner = ptr::null_mut();
-        if EqualSid(source.owner, current.owner) == 0 {
+        if !same_sid(source.owner, current.owner) {
             flags |= OWNER_SECURITY_INFORMATION;
             owner = source.owner;
         }
         let mut group = ptr::null_mut();
-        if EqualSid(source.group, current.group) == 0 {
+        if !same_sid(source.group, current.group) {
             flags |= GROUP_SECURITY_INFORMATION;
             group = source.group;
         }
-        let rights = if owner.is_null() && group.is_null() {
-            WRITE_DAC
-        } else {
-            WRITE_DAC | WRITE_OWNER
-        };
+        // Reopen reads file attributes to check identity, and SetSecurityInfo
+        // reads the staged security descriptor when applying an inherited DACL.
+        let mut rights = FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC;
+        if !owner.is_null() || !group.is_null() {
+            rights |= WRITE_OWNER;
+        }
         let file = staged.reopen(OpenOptions::new().write(true).access_mode(rights))?;
         let status = SetSecurityInfo(
             file.as_raw_handle(),
@@ -178,6 +225,10 @@ pub(super) fn preserve(original: &fs::File, staged: &fs::File) -> io::Result<()>
         );
         if status != ERROR_SUCCESS {
             return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        // Inheritance from the staging directory can change the resulting ACL.
+        if !source.matches(&Security::read(&file)?)? {
+            return Err(io::ErrorKind::PermissionDenied.into());
         }
     }
     Ok(())

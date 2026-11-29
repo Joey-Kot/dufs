@@ -7,35 +7,25 @@ use fixtures::{server, Error, TestServer};
 use rstest::rstest;
 
 #[rstest]
-fn path_prefix_index(#[with(&["--path-prefix", "xyz"])] server: TestServer) -> Result<(), Error> {
-    let resp = reqwest::blocking::get(format!("{}{}", server.url(), "xyz"))?;
+fn path_prefix_serves_directories_and_files(
+    #[with(&["--path-prefix", "xyz"])] server: TestServer,
+) -> Result<(), Error> {
+    let resp = reqwest::blocking::get(server.url().join("xyz")?)?;
     assert_resp_paths!(resp);
-    Ok(())
-}
-
-#[rstest]
-fn path_prefix_file(#[with(&["--path-prefix", "xyz"])] server: TestServer) -> Result<(), Error> {
-    let resp = reqwest::blocking::get(format!("{}{}/index.html", server.url(), "xyz"))?;
+    let resp = reqwest::blocking::get(server.url().join("xyz/index.html")?)?;
     assert_eq!(resp.status(), 200);
     assert_eq!(resp.text()?, "This is index.html");
     Ok(())
 }
 
 #[rstest]
-fn path_prefix_reject_same_component(
+fn path_prefix_must_match_a_whole_component(
     #[with(&["--path-prefix", "xyz"])] server: TestServer,
 ) -> Result<(), Error> {
-    let resp = reqwest::blocking::get(format!("{}xyzpublic.txt", server.url()))?;
-    assert_eq!(resp.status(), 400);
-    Ok(())
-}
-
-#[rstest]
-fn path_prefix_reject_extra_component_text(
-    #[with(&["--path-prefix", "xyz"])] server: TestServer,
-) -> Result<(), Error> {
-    let resp = reqwest::blocking::get(format!("{}xyzevil/public.txt", server.url()))?;
-    assert_eq!(resp.status(), 400);
+    for path in ["xyzpublic.txt", "xyzevil/public.txt"] {
+        let resp = reqwest::blocking::get(server.url().join(path)?)?;
+        assert_eq!(resp.status(), 400, "{path}");
+    }
     Ok(())
 }
 

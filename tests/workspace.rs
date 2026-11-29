@@ -207,13 +207,18 @@ fn verify_staged_upload_and_report_published_replacement(
             finish["sha256"] = json!(digest);
         }
         let job = api(&server, &format!("uploads/{key}"));
-        json_request(
+        let response = json_request(
             client
                 .post(api(&server, "uploads"))
                 .header("idempotency-key", &key),
             start,
-        )?
-        .error_for_status()?;
+        )?;
+        assert_eq!(
+            response.status(),
+            StatusCode::CREATED,
+            "{}",
+            response.text()?
+        );
         for (offset, bytes) in [(0, "123"), (3, tail)] {
             client
                 .patch(job.clone())
@@ -227,6 +232,7 @@ fn verify_staged_upload_and_report_published_replacement(
             finish,
         )?;
         if tail == "456" {
+            assert_eq!(response.status(), StatusCode::OK, "{}", response.text()?);
             assert_eq!(response_json(response)?["complete"], true);
             assert_eq!(
                 response_json(client.delete(job).send()?)?["path"],
@@ -263,19 +269,13 @@ fn create_preview_and_extract(
         }
     }
     let client = Client::new();
-    let created = response_json(json_request(
-        client.post(api(&server, "archives")),
+    let job = archive_job(
+        &server,
+        &client,
         json!({
             "operation": "create", "base": "/", "paths": ["/empty", "/test.txt"], "directory": "/",
             "name": filename, "format": format,
         }),
-    )?)?;
-    let job = wait_job(
-        &client,
-        &api(
-            &server,
-            &format!("archives/{}", created["id"].as_str().unwrap()),
-        ),
         None,
     )?;
     assert_eq!(job["status"], "complete", "{job}");
@@ -294,23 +294,10 @@ fn create_preview_and_extract(
         .iter()
         .any(|entry| entry["name"] == "test.txt" && entry["size"] == 16));
 
-    let extract = || {
-        json_request(
-            client.post(api(&server, "archives")),
-            json!({
-                "operation": "extract", "path": format!("/{filename}"), "destination": "/result",
-            }),
-        )
-    };
-    let created = response_json(extract()?)?;
-    let job = wait_job(
-        &client,
-        &api(
-            &server,
-            &format!("archives/{}", created["id"].as_str().unwrap()),
-        ),
-        None,
-    )?;
+    let extract = json!({
+        "operation": "extract", "path": format!("/{filename}"), "destination": "/result",
+    });
+    let job = archive_job(&server, &client, extract.clone(), None)?;
     assert_eq!(job["status"], "complete", "{job}");
     assert_eq!(
         fs::read(server.path().join("result/test.txt"))?,
@@ -326,30 +313,25 @@ fn create_preview_and_extract(
             assert_eq!(meta.permissions().mode() & 0o777, 0o750);
         }
     }
-    assert_eq!(extract()?.status(), StatusCode::PRECONDITION_FAILED);
+    let retry = json_request(client.post(api(&server, "archives")), extract)?;
+    assert_eq!(retry.status(), StatusCode::PRECONDITION_FAILED);
     Ok(())
 }
 
-#[test]
-fn batch_download_is_resumable_and_scoped() -> Result<(), Error> {
-    let state = tempfile::tempdir()?;
-    let server = server([
-        "--allow-archive",
-        "-a",
-        "alice:pass@/dir1/test.txt,/test.txt|bob:pass@/",
-        "--state-dir",
-        state.path().to_str().unwrap(),
-    ]);
+#[rstest]
+fn batch_download_is_resumable_and_scoped(
+    #[with(&["--allow-archive", "-a", "alice:pass@/dir1/test.txt,/test.txt|bob:pass@/"])]
+    server: TestServer,
+) -> Result<(), Error> {
     let client = Client::new();
-    let archive = response_json(json_request(
-        client
-            .post(api(&server, "archives"))
-            .basic_auth("alice", Some("pass")),
+    let ready = archive_job(
+        &server,
+        &client,
         json!({"operation":"create","base":"/","paths":["/dir1","/test.txt"],"name":"batch.zip","format":"zip"}),
-    )?)?;
-    let route = format!("archives/{}", archive["id"].as_str().unwrap());
-    let ready = wait_job(&client, &api(&server, &route), Some("alice"))?;
+        Some("alice"),
+    )?;
     assert_eq!(ready["download"], true, "{ready}");
+    let route = format!("archives/{}", ready["id"].as_str().unwrap());
     let download = api(&server, &format!("{route}/download"));
     let get = || {
         client
@@ -428,18 +410,12 @@ fn extraction_rejects_traversal_without_publishing(
     archive.write_all(b"outside")?;
     archive.finish()?;
     let client = Client::new();
-    let started = response_json(json_request(
-        client.post(api(&server, "archives")),
+    let job = archive_job(
+        &server,
+        &client,
         json!({
             "operation": "extract", "path": "/unsafe.zip", "destination": "/unsafe",
         }),
-    )?)?;
-    let job = wait_job(
-        &client,
-        &api(
-            &server,
-            &format!("archives/{}", started["id"].as_str().unwrap()),
-        ),
         None,
     )?;
     assert_eq!(job["status"], "error", "{job}");
@@ -499,8 +475,11 @@ fn upload_keeps_confirmed_bytes_after_interruption(
             json!({"path": "/resume.bin"}),
         )
     };
-    assert_eq!(response_json(complete()?)?["complete"], true);
-    assert_eq!(response_json(complete()?)?["complete"], true);
+    for attempt in ["first completion", "retry"] {
+        let published = response_json(complete()?)?;
+        assert_eq!(published["complete"], true, "{attempt}");
+        assert_eq!(published["path"], "/resume.bin", "{attempt}");
+    }
     assert_eq!(fs::read(server.path().join("resume.bin"))?, b"abcdefghij");
     Ok(())
 }
@@ -686,6 +665,115 @@ fn overwriting_an_upload_preserves_existing_modes(
         assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, mode);
         assert_eq!(fs::read(&path)?, b"new");
     }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[rstest]
+fn overwriting_an_upload_preserves_a_restricted_dacl(
+    #[with(&["--allow-upload", "--allow-delete"])] server: TestServer,
+) -> Result<(), Error> {
+    use std::{ffi::CStr, io, os::windows::ffi::OsStrExt, ptr};
+    use windows_sys::Win32::{
+        Foundation::{LocalFree, ERROR_SUCCESS},
+        Security::{
+            Authorization::{
+                ConvertSecurityDescriptorToStringSecurityDescriptorA,
+                ConvertStringSecurityDescriptorToSecurityDescriptorA, GetNamedSecurityInfoW,
+                SDDL_REVISION_1, SE_FILE_OBJECT,
+            },
+            SetFileSecurityW, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+        },
+    };
+    struct Local<T>(*mut T);
+    impl<T> Drop for Local<T> {
+        fn drop(&mut self) {
+            unsafe { LocalFree(self.0.cast()) };
+        }
+    }
+    fn check(ok: i32) -> io::Result<()> {
+        if ok == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    let target = server.path().join("restricted");
+    fs::write(&target, b"original")?;
+    let path: Vec<_> = target.as_os_str().encode_wide().chain([0]).collect();
+    let read_dacl = || -> Result<(bool, String), Error> {
+        let mut sd = Local(ptr::null_mut());
+        let mut text = Local(ptr::null_mut());
+        unsafe {
+            let status = GetNamedSecurityInfoW(
+                path.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut sd.0,
+            );
+            if status != ERROR_SUCCESS {
+                return Err(io::Error::from_raw_os_error(status as i32).into());
+            }
+            check(ConvertSecurityDescriptorToStringSecurityDescriptorA(
+                sd.0,
+                SDDL_REVISION_1,
+                DACL_SECURITY_INFORMATION,
+                &mut text.0,
+                ptr::null_mut(),
+            ))?;
+            let sddl = CStr::from_ptr(text.0.cast()).to_str()?;
+            let (flags, entries) = sddl
+                .split_once('(')
+                .ok_or("Expected a populated test DACL")?;
+            Ok((flags.contains('P'), entries.to_owned()))
+        }
+    };
+    let inherited = read_dacl()?;
+    let mut sd = Local(ptr::null_mut());
+    // Give the owner and SYSTEM full access and protect the file from inheritance.
+    unsafe {
+        check(ConvertStringSecurityDescriptorToSecurityDescriptorA(
+            c"D:P(A;;FA;;;OW)(A;;FA;;;SY)".as_ptr().cast(),
+            SDDL_REVISION_1,
+            &mut sd.0,
+            ptr::null_mut(),
+        ))?;
+        check(SetFileSecurityW(
+            path.as_ptr(),
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            sd.0,
+        ))?;
+    }
+    let expected = read_dacl()?;
+    assert_ne!(expected, inherited);
+
+    let client = Client::new();
+    let route = json!({"path":"/restricted","overwrite":true});
+    let mut start = route.clone();
+    start["size"] = json!(0);
+    let response = json_request(client.post(api(&server, "uploads")), start)?;
+    if !expected.0 && response.status() == StatusCode::FORBIDDEN {
+        // Filesystems that cannot reproduce this ACL must leave the original intact.
+        assert_eq!(fs::read(&target)?, b"original");
+    } else {
+        assert_eq!(
+            response.status(),
+            StatusCode::CREATED,
+            "{}",
+            response.text()?
+        );
+        let session = response_json(response)?;
+        let complete = format!("uploads/{}/complete", session["id"].as_str().unwrap());
+        let response = json_request(client.post(api(&server, &complete)), route)?;
+        assert_eq!(response.status(), StatusCode::OK, "{}", response.text()?);
+        assert!(fs::read(&target)?.is_empty());
+    }
+    assert_eq!(read_dacl()?, expected);
     Ok(())
 }
 

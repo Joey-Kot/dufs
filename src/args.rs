@@ -680,121 +680,73 @@ mod tests {
 
     use assert_fs::prelude::*;
 
-    #[test]
-    fn test_default() {
-        let cli = build_cli();
-        let matches = cli.try_get_matches_from(vec![""]).unwrap();
-        let args = Args::parse(matches).unwrap();
-        let cwd = Args::sanitize_path(std::env::current_dir().unwrap()).unwrap();
-        assert_eq!(args.serve_path, cwd);
-        assert_eq!(args.port, default_port());
-        assert_eq!(args.addrs, default_addrs());
+    fn parse_args(argv: &[&str]) -> Args {
+        Args::parse(build_cli().try_get_matches_from(argv).unwrap()).unwrap()
     }
 
     #[test]
-    fn test_args_from_cli1() {
-        let tmpdir = assert_fs::TempDir::new().unwrap();
-        let cli = build_cli();
-        let matches = cli
-            .try_get_matches_from(vec![
-                "",
-                "--hidden",
-                "tmp,*.log,*.lock",
-                &tmpdir.to_string_lossy(),
-            ])
-            .unwrap();
-        let args = Args::parse(matches).unwrap();
-        assert_eq!(args.serve_path, Args::sanitize_path(&tmpdir).unwrap());
-        assert_eq!(args.hidden, ["tmp", "*.log", "*.lock"]);
-    }
-
-    #[test]
-    fn test_args_from_cli2() {
-        let cli = build_cli();
-        let matches = cli
-            .try_get_matches_from(vec![
-                "", "--hidden", "tmp", "--hidden", "*.log", "--hidden", "*.lock",
-            ])
-            .unwrap();
-        let args = Args::parse(matches).unwrap();
-        assert_eq!(args.hidden, ["tmp", "*.log", "*.lock"]);
-    }
-
-    #[test]
-    fn test_args_from_empty_config_file() {
+    fn defaults_with_and_without_an_empty_config() {
         let tmpdir = assert_fs::TempDir::new().unwrap();
         let config_file = tmpdir.child("config.yaml");
         config_file.write_str("").unwrap();
 
-        let cli = build_cli();
-        let matches = cli
-            .try_get_matches_from(vec!["", "-c", &config_file.to_string_lossy()])
-            .unwrap();
-        let args = Args::parse(matches).unwrap();
         let cwd = Args::sanitize_path(std::env::current_dir().unwrap()).unwrap();
-        assert_eq!(args.serve_path, cwd);
-        assert_eq!(args.port, default_port());
-        assert_eq!(args.addrs, default_addrs());
+        let config = config_file.to_string_lossy();
+        for argv in [&["dufs"][..], &["dufs", "-c", &config]] {
+            let args = parse_args(argv);
+            assert_eq!(args.serve_path, cwd, "{argv:?}");
+            assert_eq!(args.port, default_port(), "{argv:?}");
+            assert_eq!(args.addrs, default_addrs(), "{argv:?}");
+        }
     }
 
     #[test]
-    fn test_args_from_config_file1() {
+    fn hidden_patterns_accept_comma_separated_and_repeated_flags() {
         let tmpdir = assert_fs::TempDir::new().unwrap();
-        let config_file = tmpdir.child("config.yaml");
-        let contents = format!(
-            r#"
-serve-path: {}
-bind: 0.0.0.0
-port: 3000
-allow-upload: true
-hidden: tmp,*.log,*.lock
-"#,
-            tmpdir.display()
-        );
-        config_file.write_str(&contents).unwrap();
-
-        let cli = build_cli();
-        let matches = cli
-            .try_get_matches_from(vec!["", "-c", &config_file.to_string_lossy()])
-            .unwrap();
-        let args = Args::parse(matches).unwrap();
-        assert_eq!(args.serve_path, Args::sanitize_path(&tmpdir).unwrap());
-        assert_eq!(
-            args.addrs,
-            vec![BindAddr::IpAddr("0.0.0.0".parse().unwrap())]
-        );
-        assert_eq!(args.hidden, ["tmp", "*.log", "*.lock"]);
-        assert_eq!(args.port, 3000);
-        assert!(args.allow_upload);
+        let path = tmpdir.to_string_lossy();
+        for argv in [
+            &["dufs", "--hidden", "tmp,*.log,*.lock", &path][..],
+            &[
+                "dufs", "--hidden", "tmp", "--hidden", "*.log", "--hidden", "*.lock", &path,
+            ],
+        ] {
+            let args = parse_args(argv);
+            assert_eq!(
+                args.serve_path,
+                Args::sanitize_path(&tmpdir).unwrap(),
+                "{argv:?}"
+            );
+            assert_eq!(args.hidden, ["tmp", "*.log", "*.lock"], "{argv:?}");
+        }
     }
 
-    #[test]
-    fn test_args_from_config_file2() {
-        let tmpdir = assert_fs::TempDir::new().unwrap();
-        let config_file = tmpdir.child("config.yaml");
-        let contents = r#"
-bind:
+    #[rstest::rstest]
+    #[case::scalar("bind: 0.0.0.0\nhidden: tmp,*.log,*.lock", &["0.0.0.0"])]
+    #[case::sequences(r#"bind:
   - 127.0.0.1
   - 192.168.8.10
 hidden:
   - tmp
   - '*.log'
-  - '*.lock'
-"#;
-        config_file.write_str(contents).unwrap();
-
-        let cli = build_cli();
-        let matches = cli
-            .try_get_matches_from(vec!["", "-c", &config_file.to_string_lossy()])
-            .unwrap();
-        let args = Args::parse(matches).unwrap();
-        assert_eq!(
-            args.addrs,
-            vec![
-                BindAddr::IpAddr("127.0.0.1".parse().unwrap()),
-                BindAddr::IpAddr("192.168.8.10".parse().unwrap())
-            ]
+  - '*.lock'"#, &["127.0.0.1", "192.168.8.10"])]
+    fn config_accepts_bind_and_hidden_values(#[case] values: &str, #[case] bind: &[&str]) {
+        let tmpdir = assert_fs::TempDir::new().unwrap();
+        let config_file = tmpdir.child("config.yaml");
+        let contents = format!(
+            "serve-path: {}\nport: 3000\nallow-upload: true\n{values}\n",
+            tmpdir.display()
         );
+        config_file.write_str(&contents).unwrap();
+
+        let args = parse_args(&["dufs", "-c", &config_file.to_string_lossy()]);
+        let expected: Vec<_> = bind
+            .iter()
+            .map(|addr| BindAddr::IpAddr(addr.parse().unwrap()))
+            .collect();
+        assert_eq!(args.serve_path, Args::sanitize_path(&tmpdir).unwrap());
+        assert_eq!(args.addrs, expected);
         assert_eq!(args.hidden, ["tmp", "*.log", "*.lock"]);
+        assert_eq!(args.port, 3000);
+        assert!(args.allow_upload);
     }
 }

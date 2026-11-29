@@ -11,19 +11,14 @@ use std::io::Read;
 use std::process::{Command, Stdio};
 
 #[rstest]
-#[case(&["-a", "user:pass@/:rw", "--log-format", "$remote_user"], false)]
-#[case(&["-a", "user:pass@/:rw", "--log-format", "$remote_user"], true)]
-fn log_remote_user(
-    tmpdir: TempDir,
-    port: u16,
-    #[case] args: &[&str],
-    #[case] is_basic: bool,
-) -> Result<(), Error> {
+#[case::digest(false)]
+#[case::basic(true)]
+fn log_remote_user(tmpdir: TempDir, port: u16, #[case] is_basic: bool) -> Result<(), Error> {
     let mut child = Command::new(assert_cmd::cargo::cargo_bin!())
         .arg(tmpdir.path())
         .arg("-p")
         .arg(port.to_string())
-        .args(args)
+        .args(["-a", "user:pass@/:rw", "--log-format", "$remote_user"])
         .stdout(Stdio::piped())
         .spawn()?;
 
@@ -52,13 +47,12 @@ fn log_remote_user(
 }
 
 #[rstest]
-#[case(&["--log-format", ""])]
-fn no_log(tmpdir: TempDir, port: u16, #[case] args: &[&str]) -> Result<(), Error> {
+fn no_log(tmpdir: TempDir, port: u16) -> Result<(), Error> {
     let mut child = Command::new(assert_cmd::cargo::cargo_bin!())
         .arg(tmpdir.path())
         .arg("-p")
         .arg(port.to_string())
-        .args(args)
+        .args(["--log-format", ""])
         .stdout(Stdio::piped())
         .spawn()?;
 

@@ -5,28 +5,16 @@ use fixtures::{server, Error, TestServer};
 use rstest::rstest;
 
 #[rstest]
-#[case(server(&[] as &[&str]), true)]
-#[case(server(&["--hidden", ".git,index.html"]), false)]
-fn hidden_get_dir(#[case] server: TestServer, #[case] exist: bool) -> Result<(), Error> {
+#[case::default(server(&[] as &[&str]), &[])]
+#[case::names(server(&["--hidden", ".git,index.html"]), &[".git/", "index.html"])]
+#[case::glob(server(&["--hidden", "*.html"]), &["index.html", "test.html"])]
+fn hidden_get_dir(#[case] server: TestServer, #[case] hidden: &[&str]) -> Result<(), Error> {
     let resp = reqwest::blocking::get(server.url())?;
     assert_eq!(resp.status(), 200);
     let paths = utils::retrieve_index_paths(&resp.text()?);
-    assert!(paths.contains("dir1/"));
-    assert_eq!(paths.contains(".git/"), exist);
-    assert_eq!(paths.contains("index.html"), exist);
-    Ok(())
-}
-
-#[rstest]
-#[case(server(&[] as &[&str]), true)]
-#[case(server(&["--hidden", "*.html"]), false)]
-fn hidden_get_dir2(#[case] server: TestServer, #[case] exist: bool) -> Result<(), Error> {
-    let resp = reqwest::blocking::get(server.url())?;
-    assert_eq!(resp.status(), 200);
-    let paths = utils::retrieve_index_paths(&resp.text()?);
-    assert!(paths.contains("dir1/"));
-    assert_eq!(paths.contains("index.html"), exist);
-    assert_eq!(paths.contains("test.html"), exist);
+    for name in ["dir1/", ".git/", "index.html", "test.html"] {
+        assert_eq!(paths.contains(name), !hidden.contains(&name), "{name}");
+    }
     Ok(())
 }
 
@@ -50,8 +38,11 @@ fn hidden_search_dir(#[case] server: TestServer, #[case] exist: bool) -> Result<
     let resp = reqwest::blocking::get(format!("{}?q={}", server.url(), "test.html"))?;
     assert_eq!(resp.status(), 200);
     let paths = utils::retrieve_index_paths(&resp.text()?);
-    for p in paths {
-        assert_eq!(p.contains("test.html"), exist);
+    if exist {
+        assert!(paths.contains("test.html"));
+        assert!(paths.iter().all(|p| p.ends_with("test.html")));
+    } else {
+        assert!(paths.is_empty());
     }
     Ok(())
 }

@@ -2,6 +2,8 @@ mod fixtures;
 mod utils;
 
 use fixtures::{server, Error, TestServer, BIN_FILE};
+use reqwest::blocking::Client;
+use reqwest::Method;
 use rstest::rstest;
 use serde_json::Value;
 use utils::retrieve_edit_file;
@@ -26,16 +28,15 @@ fn head_dir(server: TestServer) -> Result<(), Error> {
 }
 
 #[rstest]
-fn get_dir_404(server: TestServer) -> Result<(), Error> {
-    let resp = reqwest::blocking::get(format!("{}404/", server.url()))?;
-    assert_eq!(resp.status(), 404);
-    Ok(())
-}
-
-#[rstest]
-fn head_dir_404(server: TestServer) -> Result<(), Error> {
-    let resp = fetch!(b"HEAD", format!("{}404/", server.url())).send()?;
-    assert_eq!(resp.status(), 404);
+fn missing_files_and_directories_return_404(server: TestServer) -> Result<(), Error> {
+    let client = Client::new();
+    for path in ["404", "404/"] {
+        let url = server.url().join(path)?;
+        for method in [Method::GET, Method::HEAD] {
+            let resp = client.request(method.clone(), url.clone()).send()?;
+            assert_eq!(resp.status(), 404, "{method} {path}");
+        }
+    }
     Ok(())
 }
 
@@ -120,24 +121,12 @@ fn head_dir_zip(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
 
 #[rstest]
 fn get_dir_search(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
-    let resp = reqwest::blocking::get(format!("{}?q={}", server.url(), "test.html"))?;
-    assert_eq!(resp.status(), 200);
-    let paths = utils::retrieve_index_paths(&resp.text()?);
-    assert!(!paths.is_empty());
-    for p in paths {
-        assert!(p.contains("test.html"));
-    }
-    Ok(())
-}
-
-#[rstest]
-fn get_dir_search2(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
-    let resp = reqwest::blocking::get(format!("{}?q={BIN_FILE}", server.url()))?;
-    assert_eq!(resp.status(), 200);
-    let paths = utils::retrieve_index_paths(&resp.text()?);
-    assert!(!paths.is_empty());
-    for p in paths {
-        assert!(p.contains(BIN_FILE));
+    for name in ["test.html", BIN_FILE] {
+        let resp = reqwest::blocking::get(format!("{}?q={name}", server.url()))?;
+        assert_eq!(resp.status(), 200, "{name}");
+        let paths = utils::retrieve_index_paths(&resp.text()?);
+        assert!(paths.contains(name), "{name}");
+        assert!(paths.iter().all(|p| p.contains(name)), "{name}");
     }
     Ok(())
 }
@@ -180,18 +169,28 @@ fn empty_search(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
 }
 
 #[rstest]
-fn get_file(server: TestServer) -> Result<(), Error> {
-    let resp = reqwest::blocking::get(format!("{}index.html", server.url()))?;
-    assert_eq!(resp.status(), 200);
-    assert_eq!(
-        resp.headers().get("content-type").unwrap(),
-        "text/html; charset=UTF-8"
-    );
-    assert_eq!(resp.headers().get("accept-ranges").unwrap(), "bytes");
-    assert!(resp.headers().contains_key("etag"));
-    assert!(resp.headers().contains_key("last-modified"));
-    assert!(resp.headers().contains_key("content-length"));
-    assert_eq!(resp.text()?, "This is index.html");
+fn get_and_head_file(server: TestServer) -> Result<(), Error> {
+    let client = Client::new();
+    let url = server.url().join("index.html")?;
+    for (method, body) in [(Method::GET, "This is index.html"), (Method::HEAD, "")] {
+        let resp = client.request(method.clone(), url.clone()).send()?;
+        assert_eq!(resp.status(), 200, "{method}");
+        assert_eq!(
+            resp.headers()["content-type"],
+            "text/html; charset=UTF-8",
+            "{method}"
+        );
+        assert_eq!(resp.headers()["accept-ranges"], "bytes", "{method}");
+        for header in [
+            "content-disposition",
+            "etag",
+            "last-modified",
+            "content-length",
+        ] {
+            assert!(resp.headers().contains_key(header), "{method} {header}");
+        }
+        assert_eq!(resp.text()?, body, "{method}");
+    }
     Ok(())
 }
 
@@ -208,23 +207,6 @@ fn get_file_json(server: TestServer) -> Result<(), Error> {
     assert_eq!(json["path_type"], "File");
     assert!(json["size"].as_u64().is_some());
     assert!(json["mtime"].as_u64().is_some());
-    Ok(())
-}
-
-#[rstest]
-fn head_file(server: TestServer) -> Result<(), Error> {
-    let resp = fetch!(b"HEAD", format!("{}index.html", server.url())).send()?;
-    assert_eq!(resp.status(), 200);
-    assert_eq!(
-        resp.headers().get("content-type").unwrap(),
-        "text/html; charset=UTF-8"
-    );
-    assert_eq!(resp.headers().get("accept-ranges").unwrap(), "bytes");
-    assert!(resp.headers().contains_key("content-disposition"));
-    assert!(resp.headers().contains_key("etag"));
-    assert!(resp.headers().contains_key("last-modified"));
-    assert!(resp.headers().contains_key("content-length"));
-    assert_eq!(resp.text()?, "");
     Ok(())
 }
 
@@ -247,13 +229,6 @@ fn hash_file(#[with(&["--allow-hash"])] server: TestServer) -> Result<(), Error>
 fn no_hash_file(server: TestServer) -> Result<(), Error> {
     let resp = reqwest::blocking::get(format!("{}index.html?hash", server.url()))?;
     assert_eq!(resp.status(), 403);
-    Ok(())
-}
-
-#[rstest]
-fn get_file_404(server: TestServer) -> Result<(), Error> {
-    let resp = reqwest::blocking::get(format!("{}404", server.url()))?;
-    assert_eq!(resp.status(), 404);
     Ok(())
 }
 
@@ -282,26 +257,11 @@ fn get_file_newline_path(server: TestServer) -> Result<(), Error> {
 
 #[rstest]
 fn get_file_edit(server: TestServer) -> Result<(), Error> {
-    let resp = fetch!(b"GET", format!("{}index.html?edit", server.url())).send()?;
-    assert_eq!(resp.status(), 200);
-    let editable = retrieve_edit_file(&resp.text().unwrap()).unwrap();
-    assert!(editable);
-    Ok(())
-}
-
-#[rstest]
-fn get_file_edit_bin(server: TestServer) -> Result<(), Error> {
-    let resp = fetch!(b"GET", format!("{}{BIN_FILE}?edit", server.url())).send()?;
-    assert_eq!(resp.status(), 200);
-    let editable = retrieve_edit_file(&resp.text().unwrap()).unwrap();
-    assert!(!editable);
-    Ok(())
-}
-
-#[rstest]
-fn head_file_404(server: TestServer) -> Result<(), Error> {
-    let resp = fetch!(b"HEAD", format!("{}404", server.url())).send()?;
-    assert_eq!(resp.status(), 404);
+    for (name, editable) in [("index.html", true), (BIN_FILE, false)] {
+        let resp = reqwest::blocking::get(format!("{}{name}?edit", server.url()))?;
+        assert_eq!(resp.status(), 200, "{name}");
+        assert_eq!(retrieve_edit_file(&resp.text()?), Some(editable), "{name}");
+    }
     Ok(())
 }
 
@@ -318,32 +278,16 @@ fn options_dir(server: TestServer) -> Result<(), Error> {
 }
 
 #[rstest]
-fn put_file(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
-    let url = format!("{}file1", server.url());
-    let resp = fetch!(b"PUT", &url).body(b"abc".to_vec()).send()?;
+#[case::root(server(&["-A"]), "file1")]
+#[case::missing_parent(server(&["-A"]), "xyz/file1")]
+#[case::missing_ancestors(server(&["--allow-upload"]), "newdir/subdir/file1")]
+fn put_file(#[case] server: TestServer, #[case] path: &str) -> Result<(), Error> {
+    let url = server.url().join(path)?;
+    let resp = fetch!(b"PUT", url.clone()).body("abc").send()?;
     assert_eq!(resp.status(), 201);
     let resp = reqwest::blocking::get(url)?;
     assert_eq!(resp.status(), 200);
-    Ok(())
-}
-
-#[rstest]
-fn put_file_create_dir(#[with(&["-A"])] server: TestServer) -> Result<(), Error> {
-    let url = format!("{}xyz/file1", server.url());
-    let resp = fetch!(b"PUT", &url).body(b"abc".to_vec()).send()?;
-    assert_eq!(resp.status(), 201);
-    let resp = reqwest::blocking::get(url)?;
-    assert_eq!(resp.status(), 200);
-    Ok(())
-}
-
-#[rstest]
-fn put_file_create_deep_dir(#[with(&["--allow-upload"])] server: TestServer) -> Result<(), Error> {
-    let url = format!("{}newdir/subdir/file1", server.url());
-    let resp = fetch!(b"PUT", &url).body(b"abc".to_vec()).send()?;
-    assert_eq!(resp.status(), 201);
-    let resp = reqwest::blocking::get(url)?;
-    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.text()?, "abc");
     Ok(())
 }
 

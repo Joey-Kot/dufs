@@ -5,25 +5,28 @@ use fixtures::{server, Error, TestServer};
 use rstest::rstest;
 
 #[rstest]
-fn ls_dir_sort_by_name(server: TestServer) -> Result<(), Error> {
-    let url = server.url();
-    let resp = reqwest::blocking::get(format!("{url}?sort=name&order=asc"))?;
-    let paths1 = self::utils::retrieve_index_paths(&resp.text()?);
-    let resp = reqwest::blocking::get(format!("{url}?sort=name&order=desc"))?;
-    let mut paths2 = self::utils::retrieve_index_paths(&resp.text()?);
-    paths2.reverse();
-    assert_eq!(paths1, paths2);
-    Ok(())
-}
-
-#[rstest]
-fn search_dir_sort_by_name(server: TestServer) -> Result<(), Error> {
-    let url = server.url();
-    let resp = reqwest::blocking::get(format!("{url}?q=test.html&sort=name&order=asc"))?;
-    let paths1 = self::utils::retrieve_index_paths(&resp.text()?);
-    let resp = reqwest::blocking::get(format!("{url}?q=test.html&sort=name&order=desc"))?;
-    let mut paths2 = self::utils::retrieve_index_paths(&resp.text()?);
-    paths2.reverse();
-    assert_eq!(paths1, paths2);
+fn listings_and_search_results_sort_by_name(
+    #[with(&["--allow-search"])] server: TestServer,
+) -> Result<(), Error> {
+    let url = server.url().join("content-types/")?;
+    for (query, expected) in [
+        (
+            "",
+            &["bin", "bin.tar", "file", "file-gbk.txt", "file-utf8.txt"][..],
+        ),
+        ("q=file&", &["file", "file-gbk.txt", "file-utf8.txt"]),
+    ] {
+        let paths = |order: &str| -> Result<Vec<String>, Error> {
+            let resp = reqwest::blocking::get(format!("{url}?{query}sort=name&order={order}"))?;
+            Ok(
+                utils::retrieve_index_paths(&resp.error_for_status()?.text()?)
+                    .into_iter()
+                    .collect(),
+            )
+        };
+        assert_eq!(paths("asc")?, expected, "ascending {query:?}");
+        let descending: Vec<_> = expected.iter().copied().rev().collect();
+        assert_eq!(paths("desc")?, descending, "descending {query:?}");
+    }
     Ok(())
 }

@@ -3,7 +3,9 @@ use assert_fs::prelude::*;
 use port_check::free_local_port;
 use reqwest::Url;
 use rstest::fixture;
+use std::collections::BTreeSet;
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -114,7 +116,15 @@ pub fn tmpdir() -> TempDir {
 #[fixture]
 #[allow(dead_code)]
 pub fn port() -> u16 {
-    free_local_port().expect("Couldn't find a free local port")
+    // The OS can offer the same port to another test before the first child binds it.
+    static ASSIGNED: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
+    let mut assigned = ASSIGNED.lock().unwrap();
+    loop {
+        let port = free_local_port().expect("Couldn't find a free local port");
+        if assigned.insert(port) {
+            return port;
+        }
+    }
 }
 
 /// Run dufs as a server; Start with a temporary directory, a free port and some
@@ -126,9 +136,9 @@ where
     I: IntoIterator + Clone,
     I::Item: AsRef<std::ffi::OsStr>,
 {
-    let port = port();
     let tmpdir = tmpdir();
     let state_dir = TempDir::new().expect("Couldn't create a workspace state directory");
+    let port = port();
     let child = Command::new(assert_cmd::cargo::cargo_bin!())
         .env("DUFS_STATE_DIR", state_dir.path())
         .arg(tmpdir.path())

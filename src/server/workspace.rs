@@ -724,6 +724,8 @@ impl StagedFile {
         if overwrite {
             if let Some(original) = permissions::open_original(parent, name)? {
                 permissions::preserve(&original, &self.file)?;
+                // Windows can refuse to replace the destination while it is open.
+                drop(original);
                 self.directory.directory.rename("contents", parent, name)?;
                 return Ok(());
             }

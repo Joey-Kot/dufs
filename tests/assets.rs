@@ -3,98 +3,37 @@ mod utils;
 
 use assert_fs::fixture::TempDir;
 use fixtures::{port, server, tmpdir, wait_for_port, Error, TestServer, DIR_ASSETS};
+use reqwest::blocking::Client;
 use rstest::rstest;
 use std::process::{Command, Stdio};
 
 #[rstest]
-fn assets(server: TestServer) -> Result<(), Error> {
-    let ver = env!("CARGO_PKG_VERSION");
-    let resp = reqwest::blocking::get(server.url())?;
-    let index_js = format!("/__dufs_v{ver}__/index.js");
-    let index_css = format!("/__dufs_v{ver}__/index.css");
-    let favicon_ico = format!("/__dufs_v{ver}__/favicon.ico");
-    let text = resp.text()?;
-    println!("{text}");
-    assert!(text.contains(&format!(r#"href="{index_css}""#)));
-    assert!(text.contains(&format!(r#"href="{favicon_ico}""#)));
-    assert!(text.contains(&format!(r#"src="{index_js}""#)));
-    Ok(())
-}
-
-#[rstest]
-fn asset_js(server: TestServer) -> Result<(), Error> {
-    let url = format!(
-        "{}__dufs_v{}__/index.js",
-        server.url(),
-        env!("CARGO_PKG_VERSION")
-    );
-    let resp = reqwest::blocking::get(url)?;
-    assert_eq!(resp.status(), 200);
-    assert_eq!(
-        resp.headers().get("content-type").unwrap(),
-        "application/javascript; charset=UTF-8"
-    );
-    Ok(())
-}
-
-#[rstest]
-fn asset_css(server: TestServer) -> Result<(), Error> {
-    let url = format!(
-        "{}__dufs_v{}__/index.css",
-        server.url(),
-        env!("CARGO_PKG_VERSION")
-    );
-    let resp = reqwest::blocking::get(url)?;
-    assert_eq!(resp.status(), 200);
-    assert_eq!(
-        resp.headers().get("content-type").unwrap(),
-        "text/css; charset=UTF-8"
-    );
-    Ok(())
-}
-
-#[rstest]
-fn asset_ico(server: TestServer) -> Result<(), Error> {
-    let url = format!(
-        "{}__dufs_v{}__/favicon.ico",
-        server.url(),
-        env!("CARGO_PKG_VERSION")
-    );
-    let resp = reqwest::blocking::get(url)?;
-    assert_eq!(resp.status(), 200);
-    assert_eq!(resp.headers().get("content-type").unwrap(), "image/x-icon");
-    Ok(())
-}
-
-#[rstest]
-fn assets_with_prefix(#[with(&["--path-prefix", "xyz"])] server: TestServer) -> Result<(), Error> {
-    let ver = env!("CARGO_PKG_VERSION");
-    let resp = reqwest::blocking::get(format!("{}xyz/", server.url()))?;
-    let index_js = format!("/xyz/__dufs_v{ver}__/index.js");
-    let index_css = format!("/xyz/__dufs_v{ver}__/index.css");
-    let favicon_ico = format!("/xyz/__dufs_v{ver}__/favicon.ico");
-    let text = resp.text()?;
-    assert!(text.contains(&format!(r#"href="{index_css}""#)));
-    assert!(text.contains(&format!(r#"href="{favicon_ico}""#)));
-    assert!(text.contains(&format!(r#"src="{index_js}""#)));
-    Ok(())
-}
-
-#[rstest]
-fn asset_js_with_prefix(
-    #[with(&["--path-prefix", "xyz"])] server: TestServer,
+#[case::root(server(&[] as &[&str]), "/")]
+#[case::prefixed(server(&["--path-prefix", "xyz"]), "/xyz/")]
+fn index_links_to_served_assets(
+    #[case] server: TestServer,
+    #[case] base: &str,
 ) -> Result<(), Error> {
-    let url = format!(
-        "{}xyz/__dufs_v{}__/index.js",
-        server.url(),
-        env!("CARGO_PKG_VERSION")
-    );
-    let resp = reqwest::blocking::get(url)?;
-    assert_eq!(resp.status(), 200);
-    assert_eq!(
-        resp.headers().get("content-type").unwrap(),
-        "application/javascript; charset=UTF-8"
-    );
+    let client = Client::new();
+    let root = server.url().join(base)?;
+    let html = client
+        .get(root.clone())
+        .send()?
+        .error_for_status()?
+        .text()?;
+    let assets = root.join(&format!("__dufs_v{}__/", env!("CARGO_PKG_VERSION")))?;
+    for (name, attribute, mime) in [
+        ("index.js", "src", "application/javascript; charset=UTF-8"),
+        ("index.css", "href", "text/css; charset=UTF-8"),
+        ("favicon.ico", "href", "image/x-icon"),
+    ] {
+        let url = assets.join(name)?;
+        let link = format!(r#"{attribute}="{}""#, url.path());
+        assert!(html.contains(&link), "missing {link}");
+        let resp = client.get(url).send()?;
+        assert_eq!(resp.status(), 200, "{name}");
+        assert_eq!(resp.headers()["content-type"], mime, "{name}");
+    }
     Ok(())
 }
 

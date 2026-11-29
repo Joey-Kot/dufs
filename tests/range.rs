@@ -6,37 +6,36 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use rstest::rstest;
 
 #[rstest]
-fn get_file_range(server: TestServer) -> Result<(), Error> {
-    let resp = fetch!(b"GET", format!("{}index.html", server.url()))
-        .header("range", HeaderValue::from_static("bytes=0-6"))
-        .send()?;
-    assert_eq!(resp.status(), 206);
-    assert_eq!(resp.headers().get("content-range").unwrap(), "bytes 0-6/18");
-    assert_eq!(resp.headers().get("accept-ranges").unwrap(), "bytes");
-    assert_eq!(resp.headers().get("content-length").unwrap(), "7");
-    assert_eq!(resp.text()?, "This is");
-    Ok(())
-}
-
-#[rstest]
-fn get_file_range_clips_at_eof(server: TestServer) -> Result<(), Error> {
-    let resp = fetch!(b"GET", format!("{}index.html", server.url()))
-        .header("range", HeaderValue::from_static("bytes=12-20"))
-        .send()?;
-    assert_eq!(resp.status(), 206);
-    assert_eq!(resp.headers()["content-range"], "bytes 12-17/18");
-    assert_eq!(resp.headers()["content-length"], "6");
-    assert_eq!(resp.text()?, "x.html");
+fn get_file_single_range(server: TestServer) -> Result<(), Error> {
+    let url = server.url().join("index.html")?;
+    for (range, expected, body) in [
+        ("bytes=0-6", "bytes 0-6/18", "This is"),
+        ("bytes=12-20", "bytes 12-17/18", "x.html"),
+        ("bytes=0-6, 20-30", "bytes 0-6/18", "This is"),
+    ] {
+        let resp = fetch!(b"GET", url.clone()).header("range", range).send()?;
+        assert_eq!(resp.status(), 206, "{range}");
+        assert_eq!(resp.headers()["content-range"], expected, "{range}");
+        assert_eq!(resp.headers()["accept-ranges"], "bytes", "{range}");
+        assert_eq!(
+            resp.headers()["content-length"].to_str()?,
+            body.len().to_string(),
+            "{range}"
+        );
+        assert_eq!(resp.text()?, body, "{range}");
+    }
     Ok(())
 }
 
 #[rstest]
 fn get_file_range_invalid(server: TestServer) -> Result<(), Error> {
-    let resp = fetch!(b"GET", format!("{}index.html", server.url()))
-        .header("range", HeaderValue::from_static("bytes=20-"))
-        .send()?;
-    assert_eq!(resp.status(), 416);
-    assert_eq!(resp.headers().get("content-range").unwrap(), "bytes */18");
+    let url = server.url().join("index.html")?;
+    for range in ["bytes=20-", "bytes=10-1", "bytes=10-1,20-2"] {
+        let resp = fetch!(b"GET", url.clone()).header("range", range).send()?;
+        assert_eq!(resp.status(), 416, "{range}");
+        assert_eq!(resp.headers()["content-range"], "bytes */18", "{range}");
+        assert_eq!(resp.headers()["accept-ranges"], "bytes", "{range}");
+    }
     Ok(())
 }
 
@@ -90,38 +89,5 @@ fn get_file_multipart_range(server: TestServer) -> Result<(), Error> {
     assert_eq!(headers.get("content-range").unwrap(), "bytes 6-17/18");
     assert_eq!(*body, "s index.html");
 
-    Ok(())
-}
-
-#[rstest]
-fn get_file_range_ignores_unsatisfiable_member(server: TestServer) -> Result<(), Error> {
-    let resp = fetch!(b"GET", format!("{}index.html", server.url()))
-        .header("range", HeaderValue::from_static("bytes=0-6, 20-30"))
-        .send()?;
-    assert_eq!(resp.status(), 206);
-    assert_eq!(resp.headers()["content-range"], "bytes 0-6/18");
-    assert_eq!(resp.text()?, "This is");
-    Ok(())
-}
-
-#[rstest]
-fn get_file_range_reversed(server: TestServer) -> Result<(), Error> {
-    let resp = fetch!(b"GET", format!("{}index.html", server.url()))
-        .header("range", HeaderValue::from_static("bytes=10-1"))
-        .send()?;
-    assert_eq!(resp.status(), 416);
-    assert_eq!(resp.headers().get("content-range").unwrap(), "bytes */18");
-    assert_eq!(resp.headers().get("accept-ranges").unwrap(), "bytes");
-    Ok(())
-}
-
-#[rstest]
-fn get_file_multipart_range_reversed(server: TestServer) -> Result<(), Error> {
-    let resp = fetch!(b"GET", format!("{}index.html", server.url()))
-        .header("range", HeaderValue::from_static("bytes=10-1,20-2"))
-        .send()?;
-    assert_eq!(resp.status(), 416);
-    assert_eq!(resp.headers().get("content-range").unwrap(), "bytes */18");
-    assert_eq!(resp.headers().get("accept-ranges").unwrap(), "bytes");
     Ok(())
 }

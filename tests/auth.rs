@@ -144,9 +144,9 @@ fn auth_no_skip_if_anonymous(
 }
 
 #[rstest]
-fn auth_check(
-    #[with(&["--auth", "user:pass@/:rw", "--auth", "user2:pass2@/", "-A"])] server: TestServer,
-) -> Result<(), Error> {
+#[case::separate_rules(server(&["--auth", "user:pass@/:rw", "--auth", "user2:pass2@/", "-A"]))]
+#[case::compact_rules(server(&["--auth", "user:pass@/:rw|user2:pass2@/", "-A"]))]
+fn auth_check(#[case] server: TestServer) -> Result<(), Error> {
     let url = format!("{}", server.url());
     let resp = fetch!(b"CHECKAUTH", &url).send()?;
     assert_eq!(resp.status(), 401);
@@ -158,21 +158,7 @@ fn auth_check(
 }
 
 #[rstest]
-fn auth_check2(
-    #[with(&["--auth", "user:pass@/:rw|user2:pass2@/", "-A"])] server: TestServer,
-) -> Result<(), Error> {
-    let url = format!("{}", server.url());
-    let resp = fetch!(b"CHECKAUTH", &url).send()?;
-    assert_eq!(resp.status(), 401);
-    let resp = send_with_digest_auth(fetch!(b"CHECKAUTH", &url), "user", "pass")?;
-    assert_eq!(resp.status(), 200);
-    let resp = send_with_digest_auth(fetch!(b"CHECKAUTH", &url), "user2", "pass2")?;
-    assert_eq!(resp.status(), 200);
-    Ok(())
-}
-
-#[rstest]
-fn auth_check3(
+fn auth_check_anonymous_login(
     #[with(&["--auth", "user:pass@/:rw", "--auth", "@/dir1:rw", "-A"])] server: TestServer,
 ) -> Result<(), Error> {
     let url = format!("{}dir1/", server.url());
@@ -237,53 +223,33 @@ fn auth_nest_share(
 }
 
 #[rstest]
-#[case(server(&["--auth", "user:pass@/:rw", "-A"]), "user", "pass")]
-#[case(server(&["--auth", "u1:p1@/:rw", "-A"]), "u1", "p1")]
-fn auth_basic(
-    #[case] server: TestServer,
-    #[case] user: &str,
-    #[case] pass: &str,
-) -> Result<(), Error> {
+fn auth_basic(#[with(&["--auth", "u1:p1@/:rw", "-A"])] server: TestServer) -> Result<(), Error> {
     let url = format!("{}file1", server.url());
     let resp = fetch!(b"PUT", &url).body(b"abc".to_vec()).send()?;
     assert_eq!(resp.status(), 401);
     let resp = fetch!(b"PUT", &url)
         .body(b"abc".to_vec())
-        .basic_auth(user, Some(pass))
+        .basic_auth("u1", Some("p1"))
         .send()?;
     assert_eq!(resp.status(), 201);
     Ok(())
 }
 
 #[rstest]
-fn auth_webdav_move(
+fn auth_webdav_requires_access_to_the_destination(
     #[with(&["--auth", "user:pass@/:rw", "--auth", "user3:pass3@/dir1:rw", "-A"])]
     server: TestServer,
 ) -> Result<(), Error> {
     let origin_url = format!("{}dir1/test.html", server.url());
     let new_url = format!("{}test2.html", server.url());
-    let resp = send_with_digest_auth(
-        fetch!(b"MOVE", &origin_url).header("Destination", &new_url),
-        "user3",
-        "pass3",
-    )?;
-    assert_eq!(resp.status(), 403);
-    Ok(())
-}
-
-#[rstest]
-fn auth_webdav_copy(
-    #[with(&["--auth", "user:pass@/:rw", "--auth", "user3:pass3@/dir1:rw", "-A"])]
-    server: TestServer,
-) -> Result<(), Error> {
-    let origin_url = format!("{}dir1/test.html", server.url());
-    let new_url = format!("{}test2.html", server.url());
-    let resp = send_with_digest_auth(
-        fetch!(b"COPY", &origin_url).header("Destination", &new_url),
-        "user3",
-        "pass3",
-    )?;
-    assert_eq!(resp.status(), 403);
+    for method in ["COPY", "MOVE"] {
+        let resp = send_with_digest_auth(
+            fetch!(method.as_bytes(), &origin_url).header("Destination", &new_url),
+            "user3",
+            "pass3",
+        )?;
+        assert_eq!(resp.status(), 403, "{method}");
+    }
     Ok(())
 }
 

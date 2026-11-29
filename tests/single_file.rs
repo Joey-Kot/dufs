@@ -1,7 +1,6 @@
 //! Run file server with different args
 
 mod fixtures;
-mod utils;
 
 use assert_fs::fixture::TempDir;
 use fixtures::{port, tmpdir, wait_for_port, Error};
@@ -9,51 +8,32 @@ use rstest::rstest;
 use std::process::{Command, Stdio};
 
 #[rstest]
-#[case("index.html")]
-fn single_file(tmpdir: TempDir, port: u16, #[case] file: &str) -> Result<(), Error> {
+#[case::root(&[], &[("/", 200), ("/index.html", 200)])]
+#[case::prefixed(&["--path-prefix", "xyz"], &[("/xyz", 200), ("/xyz/", 200), ("/xyz/index.html", 200), ("/", 400)])]
+fn single_file(
+    tmpdir: TempDir,
+    port: u16,
+    #[case] args: &[&str],
+    #[case] routes: &[(&str, u16)],
+) -> Result<(), Error> {
     let mut child = Command::new(assert_cmd::cargo::cargo_bin!())
-        .arg(tmpdir.path().join(file))
+        .arg(tmpdir.path().join("index.html"))
         .arg("-p")
         .arg(port.to_string())
-        .stdout(Stdio::piped())
+        .args(args)
+        .stdout(Stdio::null())
         .spawn()?;
 
     wait_for_port(port);
-
-    let resp = reqwest::blocking::get(format!("http://localhost:{port}"))?;
-    assert_eq!(resp.text()?, "This is index.html");
-    let resp = reqwest::blocking::get(format!("http://localhost:{port}/"))?;
-    assert_eq!(resp.text()?, "This is index.html");
-    let resp = reqwest::blocking::get(format!("http://localhost:{port}/index.html"))?;
-    assert_eq!(resp.text()?, "This is index.html");
-
-    child.kill()?;
-    Ok(())
-}
-
-#[rstest]
-#[case("index.html")]
-fn path_prefix_single_file(tmpdir: TempDir, port: u16, #[case] file: &str) -> Result<(), Error> {
-    let mut child = Command::new(assert_cmd::cargo::cargo_bin!())
-        .arg(tmpdir.path().join(file))
-        .arg("-p")
-        .arg(port.to_string())
-        .arg("--path-prefix")
-        .arg("xyz")
-        .stdout(Stdio::piped())
-        .spawn()?;
-
-    wait_for_port(port);
-
-    let resp = reqwest::blocking::get(format!("http://localhost:{port}/xyz"))?;
-    assert_eq!(resp.text()?, "This is index.html");
-    let resp = reqwest::blocking::get(format!("http://localhost:{port}/xyz/"))?;
-    assert_eq!(resp.text()?, "This is index.html");
-    let resp = reqwest::blocking::get(format!("http://localhost:{port}/xyz/index.html"))?;
-    assert_eq!(resp.text()?, "This is index.html");
-    let resp = reqwest::blocking::get(format!("http://localhost:{port}"))?;
-    assert_eq!(resp.status(), 400);
+    for &(path, status) in routes {
+        let resp = reqwest::blocking::get(format!("http://localhost:{port}{path}"))?;
+        assert_eq!(resp.status(), status, "{path}");
+        if status == 200 {
+            assert_eq!(resp.text()?, "This is index.html", "{path}");
+        }
+    }
 
     child.kill()?;
+    child.wait()?;
     Ok(())
 }

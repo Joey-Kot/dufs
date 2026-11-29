@@ -31,42 +31,20 @@ fn tls_works(#[case] server: TestServer) -> Result<(), Error> {
     Ok(())
 }
 
-/// Wrong path for cert throws error.
 #[rstest]
-fn wrong_path_cert() -> Result<(), Error> {
-    let port = port().to_string();
+#[case::missing_cert("wrong", "tests/data/key_pkcs8.pem", "cert")]
+#[case::missing_key("tests/data/cert.pem", "wrong", "key")]
+fn missing_tls_file(port: u16, #[case] cert: &str, #[case] key: &str, #[case] kind: &str) {
     assert_cmd::cargo::cargo_bin_cmd!()
         .args([
             "--tls-cert",
-            "wrong",
+            cert,
             "--tls-key",
-            "tests/data/key.pem",
+            key,
             "--port",
-            &port,
+            &port.to_string(),
         ])
         .assert()
         .failure()
-        .stderr(contains("Failed to load cert file at `wrong`"));
-
-    Ok(())
-}
-
-/// Wrong paths for key throws errors.
-#[rstest]
-fn wrong_path_key() -> Result<(), Error> {
-    let port = port().to_string();
-    assert_cmd::cargo::cargo_bin_cmd!()
-        .args([
-            "--tls-cert",
-            "tests/data/cert.pem",
-            "--tls-key",
-            "wrong",
-            "--port",
-            &port,
-        ])
-        .assert()
-        .failure()
-        .stderr(contains("Failed to load key file at `wrong`"));
-
-    Ok(())
+        .stderr(contains(format!("Failed to load {kind} file at `wrong`")));
 }

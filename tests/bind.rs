@@ -10,18 +10,15 @@ use std::io::Read;
 use std::process::{Command, Stdio};
 
 #[rstest]
-#[case(&["-b", "20.205.243.166"])]
-fn bind_fails(tmpdir: TempDir, port: u16, #[case] args: &[&str]) -> Result<(), Error> {
+fn bind_fails(tmpdir: TempDir, port: u16) {
     Command::new(assert_cmd::cargo::cargo_bin!())
         .arg(tmpdir.path())
         .arg("-p")
         .arg(port.to_string())
-        .args(args)
+        .args(["-b", "20.205.243.166"])
         .assert()
         .stderr(predicates::str::contains("Failed to bind"))
         .failure();
-
-    Ok(())
 }
 
 #[rstest]
