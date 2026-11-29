@@ -73,7 +73,7 @@ jobs:
           use-cross: true
           android_abi: ""
         - target: aarch64-apple-darwin
-          os: macos-14
+          os: macos-15
           platform: darwin
           arch: arm64
           use-cross: false
