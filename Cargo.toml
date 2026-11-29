@@ -14,14 +14,13 @@ keywords = ["static", "file", "server", "webdav", "cli"]
 clap = { version = "4.5", features = ["wrap_help", "env"] }
 clap_complete = "4.5"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "signal", "net"]}
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "signal", "net", "sync", "time"]}
 tokio-util = { version = "0.7",  features = ["io-util", "compat"] }
 hyper = { version = "1", features = ["http1", "server"] }
 percent-encoding = "2.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
-async-deflate-zip = "0.2.0"
 headers = "0.4"
 mime_guess = "2.0"
 if-addrs = "0.15"
@@ -50,10 +49,27 @@ rustls-pki-types = "1.2"
 hyper-util = { version = "0.1", features = ["server-auto", "tokio"] }
 http-body-util = "0.1"
 bytes = "1.5"
-pin-project-lite = "0.2"
 sha2 = "0.11.0"
 ed25519-dalek = "2.2.0"
 hex = "0.4.3"
+dirs = "7"
+cap-std = "4"
+cap-fs-ext = "4"
+unicase = "2"
+unicode-normalization = "0.1"
+flate2 = "1"
+tar = { version = "0.4.46", default-features = false }
+tempfile = "3"
+zip = { version = "8.6", default-features = false, features = ["deflate-flate2", "deflate64", "chrono", "unreserved"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", features = ["fs", "process"] }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Security_Authorization"] }
 
 [features]
 default = ["tls"]

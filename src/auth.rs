@@ -1,3 +1,5 @@
+mod path_names;
+
 use crate::{args::Args, server::Response, utils::unix_now};
 
 use anyhow::{anyhow, bail, Result};
@@ -115,8 +117,28 @@ impl AccessControl {
 
     pub fn guard(
         &self,
+        root: &Path,
         path: &str,
         method: &Method,
+        authorization: Option<&HeaderValue>,
+        token: Option<&String>,
+        guard_options: bool,
+    ) -> (Option<String>, Option<AccessPaths>) {
+        self.guard_as(
+            root,
+            path,
+            (method, method),
+            authorization,
+            token,
+            guard_options,
+        )
+    }
+
+    pub fn guard_as(
+        &self,
+        root: &Path,
+        path: &str,
+        (method, access_method): (&Method, &Method),
         authorization: Option<&HeaderValue>,
         token: Option<&String>,
         guard_options: bool,
@@ -128,7 +150,7 @@ impl AccessControl {
         if method == Method::GET {
             if let Some(token) = token {
                 if let Ok((user, ap)) = self.verify_token(token, path) {
-                    return (Some(user), ap.guard(path, method));
+                    return (Some(user), ap.guard(root, path, access_method));
                 }
             }
         }
@@ -140,7 +162,7 @@ impl AccessControl {
                         return (Some(user), Some(AccessPaths::new(AccessPerm::ReadOnly)));
                     }
                     if check_auth(authorization, method.as_str(), &user, pass).is_some() {
-                        return (Some(user), ap.guard(path, method));
+                        return (Some(user), ap.guard(root, path, access_method));
                     }
                 }
             }
@@ -153,10 +175,18 @@ impl AccessControl {
         }
 
         if let Some(ap) = self.anonymous.as_ref() {
-            return (None, ap.guard(path, method));
+            return (None, ap.guard(root, path, access_method));
         }
 
         (None, None)
+    }
+
+    pub fn can_write_root(&self, user: Option<&str>) -> bool {
+        let paths = match user {
+            Some(user) => self.users.get(user).map(|(_, paths)| paths),
+            None => self.anonymous.as_ref(),
+        };
+        paths.is_some_and(|paths| paths.perm().readwrite())
     }
 
     pub fn generate_token(&self, path: &str, user: &str) -> Result<String> {
@@ -244,8 +274,8 @@ impl AccessPaths {
         Some(())
     }
 
-    pub fn guard(&self, path: &str, method: &Method) -> Option<Self> {
-        let target = self.find(path)?;
+    fn guard(&self, root: &Path, path: &str, method: &Method) -> Option<Self> {
+        let target = self.find_fs(root, Path::new(path))?;
         if !is_readonly_method(method) && !target.perm().readwrite() {
             return None;
         }
@@ -305,39 +335,40 @@ impl AccessPaths {
         }
     }
 
-    pub fn find(&self, path: &str) -> Option<AccessPaths> {
-        let parts: Vec<&str> = path
-            .trim_matches('/')
-            .split('/')
-            .filter(|v| !v.is_empty())
-            .collect();
-        self.find_impl(&parts, self.perm)
+    #[cfg(test)]
+    fn find(&self, path: &str) -> Option<Self> {
+        self.find_fs(Path::new("."), Path::new(path))
     }
 
-    fn find_impl(&self, parts: &[&str], perm: AccessPerm) -> Option<AccessPaths> {
-        let perm = if !self.perm.indexonly() {
-            self.perm
-        } else {
-            perm
-        };
-        if parts.is_empty() {
-            if perm.indexonly() {
-                return Some(self.clone());
-            } else {
-                return Some(AccessPaths::new(perm));
-            }
-        }
-        let child = match self.children.get(parts[0]) {
-            Some(v) => v,
-            None => {
-                if perm.indexonly() {
-                    return None;
-                } else {
-                    return Some(AccessPaths::new(perm));
+    pub fn find_fs(&self, root: &Path, path: &Path) -> Option<Self> {
+        let mut node = self;
+        let mut perm = node.perm;
+        let mut parent = root.to_path_buf();
+        for part in path {
+            let mut matched = None;
+            if let Some(name) = part.to_str() {
+                for (rule, child) in &node.children {
+                    if path_names::matches(&parent, name, rule)? {
+                        // Conflicting spellings for the same entry cannot grant access.
+                        if matched.is_some() {
+                            return None;
+                        }
+                        matched = Some(child);
+                    }
                 }
             }
-        };
-        child.find_impl(&parts[1..], perm)
+            let Some(child) = matched else {
+                return (!perm.indexonly()).then(|| Self::new(perm));
+            };
+            parent.push(part);
+            node = child;
+            if !node.perm.indexonly() {
+                perm = node.perm;
+            }
+        }
+        let mut subtree = node.clone();
+        subtree.perm = perm;
+        Some(subtree)
     }
 
     pub fn child_names(&self) -> Vec<&String> {

@@ -86,41 +86,55 @@ pub fn load_private_key<T: AsRef<Path>>(file_name: T) -> Result<PrivateKeyDer<'s
 }
 
 pub fn parse_range(range: &str, size: u64) -> Option<Vec<(u64, u64)>> {
+    parse_byte_ranges(range, size, true)
+}
+
+pub fn parse_update_range(range: &str, size: u64) -> Option<Vec<(u64, u64)>> {
+    parse_byte_ranges(range, size, false)
+}
+
+fn parse_byte_ranges(range: &str, size: u64, clip: bool) -> Option<Vec<(u64, u64)>> {
     let (unit, ranges) = range.split_once('=')?;
     if unit != "bytes" {
         return None;
     }
 
+    let parse_position = |digits: &str| {
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        // A decimal HTTP position can be larger than any file we can serve.
+        digits.parse::<u64>().ok().or(clip.then_some(u64::MAX))
+    };
     let mut result = Vec::new();
     for range in ranges.split(',') {
         let (start, end) = range.trim().split_once('-')?;
         if start.is_empty() {
-            let offset = end.parse::<u64>().ok()?;
-            if offset <= size {
-                result.push((size - offset, size - 1));
-            } else {
+            let offset = parse_position(end)?;
+            if !clip && (offset == 0 || offset > size) {
                 return None;
             }
+            if offset != 0 && size != 0 {
+                result.push((size.saturating_sub(offset), size - 1));
+            }
         } else {
-            let start = start.parse::<u64>().ok()?;
-            if start < size {
-                if end.is_empty() {
-                    result.push((start, size - 1));
-                } else {
-                    let end = end.parse::<u64>().ok()?;
-                    if end < size && start <= end {
-                        result.push((start, end));
-                    } else {
-                        return None;
-                    }
-                }
+            let start = parse_position(start)?;
+            let last = size.saturating_sub(1);
+            let end = if end.is_empty() {
+                last.max(start)
             } else {
+                parse_position(end)?
+            };
+            if end < start || (!clip && (end >= size || start >= size)) {
                 return None;
+            }
+            if start < size {
+                result.push((start, end.min(last)));
             }
         }
     }
 
-    Some(result)
+    (!result.is_empty()).then_some(result)
 }
 
 pub fn is_ipv6_available() -> bool {
@@ -160,6 +174,15 @@ mod tests {
     fn test_parse_range() {
         assert_eq!(parse_range("bytes=0-499", 500), Some(vec![(0, 499)]));
         assert_eq!(parse_range("bytes=0-", 500), Some(vec![(0, 499)]));
+        assert_eq!(
+            parse_range("bytes=-18446744073709551616", 500),
+            Some(vec![(0, 499)])
+        );
+        assert_eq!(
+            parse_range("bytes=499-18446744073709551616", 500),
+            Some(vec![(499, 499)])
+        );
+        assert_eq!(parse_range("bytes=+1-2", 500), None);
         assert_eq!(parse_range("bytes=299-", 500), Some(vec![(299, 499)]));
         assert_eq!(parse_range("bytes=-500", 500), Some(vec![(0, 499)]));
         assert_eq!(parse_range("bytes=-300", 500), Some(vec![(200, 499)]));
@@ -168,9 +191,10 @@ mod tests {
             Some(vec![(0, 199), (100, 399), (400, 499), (300, 499)])
         );
         assert_eq!(parse_range("bytes=500-", 500), None);
-        assert_eq!(parse_range("bytes=-501", 500), None);
-        assert_eq!(parse_range("bytes=0-500", 500), None);
+        assert_eq!(parse_range("bytes=-501", 500), Some(vec![(0, 499)]));
+        assert_eq!(parse_range("bytes=0-500", 500), Some(vec![(0, 499)]));
         assert_eq!(parse_range("bytes=0-199,", 500), None);
-        assert_eq!(parse_range("bytes=0-199, 500-", 500), None);
+        assert_eq!(parse_range("bytes=0-199, 500-", 500), Some(vec![(0, 199)]));
+        assert_eq!(parse_update_range("bytes=0-500", 500), None);
     }
 }

@@ -46,6 +46,7 @@ fn head_dir_404(server: TestServer) -> Result<(), Error> {
 #[case(server(&["--allow-archive", "--compress", "medium"]))]
 #[case(server(&["--allow-archive", "--compress", "high"]))]
 fn get_dir_zip(#[case] server: TestServer) -> Result<(), Error> {
+    use std::io::{Cursor, Read};
     let resp = reqwest::blocking::get(format!("{}?zip", server.url()))?;
     assert_eq!(resp.status(), 200);
     assert_eq!(
@@ -53,6 +54,15 @@ fn get_dir_zip(#[case] server: TestServer) -> Result<(), Error> {
         "application/zip"
     );
     assert!(resp.headers().contains_key("content-disposition"));
+    let mut archive = zip::ZipArchive::new(Cursor::new(resp.bytes()?))?;
+    let mut contents = String::new();
+    archive
+        .by_name("dir1/test.txt")?
+        .read_to_string(&mut contents)?;
+    assert_eq!(contents, "This is dir1/test.txt");
+    let mut binary = Vec::new();
+    archive.by_name(BIN_FILE)?.read_to_end(&mut binary)?;
+    assert_eq!(binary, b"bin\0\x00123");
     Ok(())
 }
 

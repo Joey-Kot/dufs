@@ -1,5 +1,4 @@
 use anyhow::{bail, Context, Result};
-use async_deflate_zip::Compression;
 use clap::builder::{PossibleValue, PossibleValuesParser};
 use clap::{value_parser, Arg, ArgAction, ArgMatches, Command, ValueEnum};
 use clap_complete::{generate, Generator, Shell};
@@ -146,7 +145,7 @@ pub fn build_cli() -> Command {
 				.hide_env(true)
                 .long("allow-archive")
                 .action(ArgAction::SetTrue)
-                .help("Allow download folders as archive file"),
+                .help("Allow archive previews, creation and extraction"),
         )
         .arg(
             Arg::new("allow-hash")
@@ -213,6 +212,24 @@ pub fn build_cli() -> Command {
                 .value_name("file")
                 .value_parser(value_parser!(PathBuf))
                 .help("Specify the file to save logs to, other than stdout/stderr"),
+        )
+        .arg(
+            Arg::new("state-dir")
+                .env("DUFS_STATE_DIR")
+                .hide_env(true)
+                .long("state-dir")
+                .value_parser(value_parser!(PathBuf))
+                .value_name("dir")
+                .help("Store instance settings and temporary archive downloads in this directory"),
+        )
+        .arg(
+            Arg::new("archive-cache-size")
+                .env("DUFS_ARCHIVE_CACHE_SIZE")
+                .hide_env(true)
+                .long("archive-cache-size")
+                .value_parser(value_parser!(u64))
+                .value_name("bytes")
+                .help("Limit disk space for temporary archive downloads (default: 10737418240 bytes)"),
         )
         .arg(
             Arg::new("compress")
@@ -300,6 +317,9 @@ pub struct Args {
     #[serde(rename = "log-format")]
     pub http_logger: HttpLogger,
     pub log_file: Option<PathBuf>,
+    pub state_dir: Option<PathBuf>,
+    #[default(10 * 1024 * 1024 * 1024)]
+    pub archive_cache_size: u64,
     pub compress: Compress,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
@@ -426,6 +446,15 @@ impl Args {
             args.log_file = Some(log_file.clone());
         }
 
+        if let Some(state_dir) = matches.get_one::<PathBuf>("state-dir") {
+            args.state_dir = Some(std::path::absolute(state_dir)?);
+        } else if let Some(state_dir) = args.state_dir.as_mut() {
+            *state_dir = std::path::absolute(&*state_dir)?;
+        }
+
+        if let Some(size) = matches.get_one::<u64>("archive-cache-size") {
+            args.archive_cache_size = *size;
+        }
         if let Some(compress) = matches.get_one::<Compress>("compress") {
             args.compress = *compress;
         }
@@ -538,12 +567,12 @@ impl ValueEnum for Compress {
 }
 
 impl Compress {
-    pub fn to_compression(self) -> Compression {
+    pub fn level(self) -> u32 {
         match self {
-            Compress::None => Compression::none(),
-            Compress::Low => Compression::fast(),
-            Compress::Medium => Compression::default(),
-            Compress::High => Compression::best(),
+            Compress::None => 0,
+            Compress::Low => 1,
+            Compress::Medium => 6,
+            Compress::High => 9,
         }
     }
 }

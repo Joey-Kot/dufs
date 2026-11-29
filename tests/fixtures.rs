@@ -128,7 +128,9 @@ where
 {
     let port = port();
     let tmpdir = tmpdir();
+    let state_dir = TempDir::new().expect("Couldn't create a workspace state directory");
     let child = Command::new(assert_cmd::cargo::cargo_bin!())
+        .env("DUFS_STATE_DIR", state_dir.path())
         .arg(tmpdir.path())
         .arg("-p")
         .arg(port.to_string())
@@ -141,7 +143,13 @@ where
         .any(|x| x.as_ref().to_str().unwrap().contains("tls"));
 
     wait_for_port(port);
-    TestServer::new(port, tmpdir, child, is_tls)
+    TestServer {
+        port,
+        tmpdir,
+        child,
+        is_tls,
+        _state_dir: state_dir,
+    }
 }
 
 /// Wait a max of 2s for the port to become available.
@@ -163,19 +171,11 @@ pub struct TestServer {
     tmpdir: TempDir,
     child: Child,
     is_tls: bool,
+    _state_dir: TempDir,
 }
 
 #[allow(dead_code)]
 impl TestServer {
-    pub fn new(port: u16, tmpdir: TempDir, child: Child, is_tls: bool) -> Self {
-        Self {
-            port,
-            tmpdir,
-            child,
-            is_tls,
-        }
-    }
-
     pub fn url(&self) -> Url {
         let protocol = if self.is_tls { "https" } else { "http" };
         Url::parse(&format!("{}://localhost:{}", protocol, self.port)).unwrap()

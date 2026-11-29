@@ -82,7 +82,7 @@ Options:
       --allow-delete         Allow delete files/folders
       --allow-search         Allow search files/folders
       --allow-symlink        Allow symlink to files/folders outside root directory
-      --allow-archive        Allow download folders as archive file
+      --allow-archive        Allow archive previews, creation and extraction
       --allow-hash           Allow ?hash query to get file sha256 hash
       --enable-cors          Enable CORS, sets `Access-Control-Allow-Origin: *`
       --render-index         Serve index.html when requesting a directory, returns 404 if not found index.html
@@ -91,6 +91,8 @@ Options:
       --assets <path>        Set the path to the assets directory for overriding the built-in assets
       --log-format <format>  Customize http log format
       --log-file <file>      Specify the file to save logs to, other than stdout/stderr
+      --state-dir <dir>      Store instance settings and temporary archive downloads in this directory
+      --archive-cache-size <bytes>  Limit temporary archive downloads to this many bytes (default 10737418240)
       --compress <level>     Set zip compress level [default: low] [possible values: none, low, medium, high]
       --completions <shell>  Print shell completion script for <shell> [possible values: bash, elvish, fish, powershell, zsh]
       --tls-cert <path>      Path to an SSL/TLS certificate to serve with HTTPS
@@ -232,6 +234,18 @@ upload_offset=$(curl -I -s http://127.0.0.1:5000/file | tr -d '\r' | sed -n 's/c
 dd skip=$upload_offset if=file status=none ibs=1 | \
   curl -X PATCH -H "X-Update-Range: append" --data-binary @- http://127.0.0.1:5000/file
 ```
+
+With Dufs Interface, `--allow-archive` enables listing, creating and extracting ZIP, TAR and TAR.GZ archives. Writing an archive or extracting files also requires `--allow-upload` and write access to the destination. Generated downloads support HTTP byte ranges and are available for 24 hours while the server is running. Each instance stages up to 64 active resumable uploads. Completing, cancelling or leaving a session idle for 24 hours frees its slot. When replacing a file, Dufs checks that it can preserve its owner and permissions before accepting the upload.
+
+The workspace upload and archive creation endpoints accept an optional UUID v4 in the `Idempotency-Key` header. During retention, repeating the same request as the same user returns the original task and its current progress. The UUID is also the task ID for status and cancellation. To cancel before receiving the creation response, send `DELETE` to the task URL with the same key in the header. Dufs records the cancellation even if the creation request arrives later. If a keyed upload, saved archive or extraction has already published its output, cancellation returns the completed result.
+
+The upload creation or completion body can include a hexadecimal `sha256` digest. Dufs checks the staged bytes before publishing the file. A mismatch discards the staged upload and returns HTTP 422. The destination file is preserved.
+
+Temporary downloads being generated and those retained for resuming share a 10 GiB limit per instance. Set `--archive-cache-size` in bytes to change it. When the cache is full, Dufs keeps existing downloads available and reports an error for the new job. Archives saved into a shared folder use that folder's storage. Restarting Dufs clears upload sessions and generated download links and reclaims their temporary files. Ordinary files can still be resumed after a restart if their contents and validators are unchanged.
+
+ZIP, TAR and TAR.GZ preserve modification times and ordinary permission bits. On Unix, TAR and TAR.GZ also preserve filenames with non-UTF-8 bytes. ZIP reports an error when a name cannot be encoded. Batch archiving reports any symbolic link in the selection. TAR previews and extraction support Git archives and GNU sparse files.
+
+The interface name and its PWA manifest are shared by the instance. Renaming requires `--allow-upload` and write access at the server root. The name persists in the service account's state directory. Set `--state-dir` to a writable persistent location when running in a container.
 
 Health checks
 
@@ -378,6 +392,8 @@ All options can be set using environment variables prefixed with `DUFS_`.
     --assets <path>         DUFS_ASSETS=./assets
     --log-format <format>   DUFS_LOG_FORMAT=""
     --log-file <file>       DUFS_LOG_FILE=./dufs.log
+    --state-dir <dir>       DUFS_STATE_DIR=./state
+    --archive-cache-size <bytes> DUFS_ARCHIVE_CACHE_SIZE=10737418240
     --compress <compress>   DUFS_COMPRESS=low
     --tls-cert <path>       DUFS_TLS_CERT=cert.pem
     --tls-key <path>        DUFS_TLS_KEY=key.pem
@@ -416,6 +432,8 @@ render-spa: true
 assets: ./assets/
 log-format: '$remote_addr "$request" $status $http_user_agent'
 log-file: ./dufs.log
+state-dir: ./state
+archive-cache-size: 10737418240
 compress: low
 tls-cert: tests/data/cert.pem
 tls-key: tests/data/key_pkcs1.pem

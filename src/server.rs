@@ -1,13 +1,14 @@
 #![allow(clippy::too_many_arguments)]
 
+mod workspace;
+
 use crate::auth::{www_authenticate, AccessPaths, AccessPerm};
-use crate::http_utils::{body_full, IncomingStream, LengthLimitedStream};
+use crate::http_utils::{body_full, IncomingStream};
 use crate::noscript::{detect_noscript, generate_noscript_html};
 use crate::utils::{decode_uri, encode_uri, get_file_name, glob, parse_range, try_get_file_name};
 use crate::Args;
 
 use anyhow::{anyhow, Result};
-use async_deflate_zip::{Compression, WriterOptions, ZipWriter};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use bytes::Bytes;
 use chrono::{LocalResult, TimeZone, Utc};
@@ -35,12 +36,11 @@ use std::collections::HashMap;
 use std::fs::Metadata;
 use std::io::SeekFrom;
 use std::net::SocketAddr;
-use std::path::{Component, Path, PathBuf, MAIN_SEPARATOR};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{self, AtomicBool};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
-use tokio::fs::File;
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWrite};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::{fs, io};
 
 use tokio_util::io::{ReaderStream, StreamReader};
@@ -71,6 +71,7 @@ pub struct Server {
     single_file_req_paths: Vec<String>,
     running: Arc<AtomicBool>,
     webdav: Mutex<WebDavState>,
+    workspace: workspace::Workspace,
 }
 
 #[derive(Default)]
@@ -117,6 +118,7 @@ impl Server {
             Some(path) => Cow::Owned(std::fs::read_to_string(path.join("index.html"))?),
             None => Cow::Borrowed(INDEX_HTML),
         };
+        let workspace = workspace::Workspace::new(&args)?;
         Ok(Self {
             args,
             running,
@@ -124,6 +126,7 @@ impl Server {
             assets_prefix,
             html,
             webdav: Mutex::new(WebDavState::default()),
+            workspace,
         })
     }
 
@@ -181,6 +184,12 @@ impl Server {
             }
         };
 
+        if !self.args.path_is_file && relative_path.starts_with(workspace::API_PREFIX) {
+            return self
+                .handle_workspace(&relative_path[workspace::API_PREFIX.len()..], req)
+                .await;
+        }
+
         if method == Method::GET
             && self
                 .handle_internal(&relative_path, headers, &mut res)
@@ -211,6 +220,7 @@ impl Server {
             .collect();
 
         let guard = self.args.auth.guard(
+            &self.args.serve_path,
             &relative_path,
             &method,
             authorization,
@@ -259,6 +269,7 @@ impl Server {
         }
 
         let head_only = method == Method::HEAD;
+        let download = has_query_flag(&query_params, "download");
 
         if self.args.path_is_file {
             if self
@@ -266,8 +277,20 @@ impl Server {
                 .iter()
                 .any(|v| v.as_str() == req_path)
             {
-                self.handle_send_file(&self.args.serve_path, headers, head_only, &mut res)
+                if download && (method == Method::GET || head_only) {
+                    let name = try_get_file_name(&self.args.serve_path)?;
+                    self.send_file(
+                        &self.args.serve_path,
+                        headers,
+                        head_only,
+                        Some(name),
+                        &mut res,
+                    )
                     .await?;
+                } else {
+                    self.handle_send_file(&self.args.serve_path, headers, head_only, &mut res)
+                        .await?;
+                }
             } else {
                 self.handle_not_found(&query_params, headers, head_only, &mut res)
                     .await?;
@@ -392,6 +415,10 @@ impl Server {
                         } else {
                             status_forbid(&mut res);
                         }
+                    } else if download {
+                        let name = try_get_file_name(path)?;
+                        self.send_file(path, headers, head_only, Some(name), &mut res)
+                            .await?;
                     } else {
                         self.handle_send_file(path, headers, head_only, &mut res)
                             .await?;
@@ -683,8 +710,20 @@ impl Server {
             ))
             .await?;
 
-            for search_path in search_paths.into_iter() {
-                if let Ok(Some(item)) = self.to_pathitem(search_path, path.to_path_buf()).await {
+            let mut writable_parents = HashMap::new();
+            for search_path in &search_paths {
+                if let Ok(Some(mut item)) = self.to_pathitem(search_path.as_path(), path).await {
+                    if let Some(parent) = search_path.parent().filter(|parent| *parent != path) {
+                        item.parent_allow_upload =
+                            Some(*writable_parents.entry(parent).or_insert_with(|| {
+                                self.args.allow_upload
+                                    && parent
+                                        .strip_prefix(path)
+                                        .ok()
+                                        .and_then(|p| access_paths.find_fs(path, p))
+                                        .is_some_and(|access| access.perm().readwrite())
+                            }));
+                    }
                     paths.push(item);
                 }
             }
@@ -708,7 +747,6 @@ impl Server {
         access_paths: AccessPaths,
         res: &mut Response,
     ) -> Result<()> {
-        let (mut writer, reader) = tokio::io::duplex(BUF_SIZE);
         let filename = try_get_file_name(path)?;
         set_content_disposition(res, false, &format!("{filename}.zip"))?;
         res.headers_mut()
@@ -717,35 +755,47 @@ impl Server {
             return Ok(());
         }
         let path = path.to_owned();
-        let hidden = self.args.hidden.clone();
+        let hidden = Arc::new(self.args.hidden.clone());
         let running = self.running.clone();
-        let compression = self.args.compress.to_compression();
+        let compression = self.args.compress;
         let follow_symlinks = self.args.allow_symlink;
         let serve_path = self.args.serve_path.clone();
-        tokio::spawn(async move {
-            if let Err(e) = zip_dir(
-                &mut writer,
-                &path,
+        let root = self.workspace.archive_root()?.clone();
+        let (writer, reader) = tokio::io::duplex(BUF_SIZE);
+        let worker = tokio::spawn(async move {
+            let paths = collect_dir_entries(
                 access_paths,
-                &hidden,
-                compression,
+                running.clone(),
+                path.clone(),
+                hidden,
                 follow_symlinks,
-                serve_path,
-                running,
+                serve_path.clone(),
+                |entry| entry.file_type().is_file(),
             )
-            .await
-            {
-                error!("Failed to zip {}, {e}", path.display());
-            }
+            .await;
+            tokio::task::spawn_blocking(move || {
+                let writer = tokio_util::io::SyncIoBridge::new(writer);
+                workspace::stream_zip(
+                    writer,
+                    &root,
+                    &serve_path,
+                    &path,
+                    paths,
+                    follow_symlinks,
+                    compression,
+                    &running,
+                )
+            })
+            .await?
         });
-        let reader_stream = ReaderStream::with_capacity(reader, BUF_SIZE);
-        let stream_body = StreamBody::new(
-            reader_stream
-                .map_ok(Frame::data)
-                .map_err(|err| anyhow!("{err}")),
-        );
-        let boxed_body = stream_body.boxed();
-        *res.body_mut() = boxed_body;
+        let mut reader_stream = ReaderStream::with_capacity(reader, BUF_SIZE);
+        let stream = async_stream::try_stream! {
+            while let Some(chunk) = reader_stream.try_next().await? {
+                yield Frame::data(chunk);
+            }
+            worker.await??;
+        };
+        *res.body_mut() = StreamBody::new(stream).boxed();
         Ok(())
     }
 
@@ -851,6 +901,10 @@ impl Server {
             match self.args.assets.as_ref() {
                 Some(assets_path) => {
                     let path = assets_path.join(name);
+                    if name == "__dufs-pwa/manifest.webmanifest" && path.is_file() {
+                        self.send_workspace_manifest(&path, res).await?;
+                        return Ok(true);
+                    }
                     if path.exists() {
                         self.handle_send_file(&path, headers, false, res).await?;
                     } else {
@@ -910,13 +964,26 @@ impl Server {
         head_only: bool,
         res: &mut Response,
     ) -> Result<()> {
-        let (file, meta) = tokio::join!(fs::File::open(path), fs::metadata(path),);
-        let (mut file, meta) = (file?, meta?);
+        self.send_file(path, headers, head_only, None, res).await
+    }
+
+    async fn send_file(
+        &self,
+        path: &Path,
+        headers: &HeaderMap<HeaderValue>,
+        head_only: bool,
+        download_name: Option<&str>,
+        res: &mut Response,
+    ) -> Result<()> {
+        let mut file = fs::File::open(path).await?;
+        let meta = file.metadata().await?;
         let size = meta.len();
         let mut use_range = true;
         if let Some((etag, last_modified)) = extract_cache_headers(&meta) {
-            if let Some(if_unmodified_since) = headers.typed_get::<IfUnmodifiedSince>() {
-                if !if_unmodified_since.precondition_passes(last_modified.into()) {
+            if let (Some(since), Some(date)) =
+                (headers.typed_get::<IfUnmodifiedSince>(), last_modified)
+            {
+                if !since.precondition_passes(date.into()) {
                     *res.status_mut() = StatusCode::PRECONDITION_FAILED;
                     return Ok(());
                 }
@@ -927,8 +994,10 @@ impl Server {
                     return Ok(());
                 }
             }
-            if let Some(if_modified_since) = headers.typed_get::<IfModifiedSince>() {
-                if !if_modified_since.is_modified(last_modified.into()) {
+            if let (Some(since), Some(date)) =
+                (headers.typed_get::<IfModifiedSince>(), last_modified)
+            {
+                if !since.is_modified(date.into()) {
                     *res.status_mut() = StatusCode::NOT_MODIFIED;
                     return Ok(());
                 }
@@ -942,13 +1011,15 @@ impl Server {
 
             res.headers_mut()
                 .typed_insert(CacheControl::new().with_no_cache());
-            res.headers_mut().typed_insert(last_modified);
+            if let Some(date) = last_modified {
+                res.headers_mut().typed_insert(date);
+            }
             res.headers_mut().typed_insert(etag.clone());
 
             if headers.typed_get::<Range>().is_some() {
                 use_range = headers
                     .typed_get::<IfRange>()
-                    .map(|if_range| !if_range.is_modified(Some(&etag), Some(&last_modified)))
+                    .map(|if_range| !if_range.is_modified(Some(&etag), last_modified.as_ref()))
                     // Always be fresh if there is no validators
                     .unwrap_or(true);
             } else {
@@ -967,13 +1038,13 @@ impl Server {
             None
         };
 
-        res.headers_mut().insert(
-            CONTENT_TYPE,
-            HeaderValue::from_str(&get_content_type(path).await?)?,
-        );
+        let content_type =
+            get_content_type(&mut file, download_name.map(Path::new).unwrap_or(path)).await?;
+        res.headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_str(&content_type)?);
 
-        let filename = try_get_file_name(path)?;
-        set_content_disposition(res, true, filename)?;
+        let filename = download_name.unwrap_or(try_get_file_name(path)?);
+        set_content_disposition(res, download_name.is_none(), filename)?;
 
         res.headers_mut().typed_insert(AcceptRanges::bytes());
 
@@ -994,7 +1065,7 @@ impl Server {
                     }
 
                     let stream_body = StreamBody::new(
-                        LengthLimitedStream::new(file, range_size as usize)
+                        ReaderStream::with_capacity(file.take(range_size), BUF_SIZE)
                             .map_ok(Frame::data)
                             .map_err(|err| anyhow!("{err}")),
                     );
@@ -1003,32 +1074,41 @@ impl Server {
                 } else {
                     *res.status_mut() = StatusCode::PARTIAL_CONTENT;
                     let boundary = Uuid::new_v4();
-                    let mut body = Vec::new();
-                    let content_type = get_content_type(path).await?;
+                    let end_marker = format!("--{boundary}--\r\n");
+                    let mut length = end_marker.len() as u128;
+                    let mut parts = Vec::with_capacity(ranges.len());
                     for (start, end) in ranges {
-                        file.seek(SeekFrom::Start(start)).await?;
-                        let range_size = end - start + 1;
-                        let content_range = format!("bytes {start}-{end}/{size}");
-                        let part_header = format!(
-                            "--{boundary}\r\nContent-Type: {content_type}\r\nContent-Range: {content_range}\r\n\r\n",
-                        );
-                        body.extend_from_slice(part_header.as_bytes());
-                        let mut buffer = vec![0; range_size as usize];
-                        file.read_exact(&mut buffer).await?;
-                        body.extend_from_slice(&buffer);
-                        body.extend_from_slice(b"\r\n");
+                        let len = end - start + 1;
+                        let header = format!("--{boundary}\r\nContent-Type: {content_type}\r\nContent-Range: bytes {start}-{end}/{size}\r\n\r\n");
+                        length += header.len() as u128 + u128::from(len) + 2;
+                        parts.push((start, len, header));
                     }
-                    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
                     res.headers_mut().insert(
                         CONTENT_TYPE,
                         format!("multipart/byteranges; boundary={boundary}").parse()?,
                     );
-                    res.headers_mut()
-                        .insert(CONTENT_LENGTH, format!("{}", body.len()).parse()?);
+                    if let Ok(length) = u64::try_from(length) {
+                        res.headers_mut().typed_insert(ContentLength(length));
+                    }
                     if head_only {
                         return Ok(());
                     }
-                    *res.body_mut() = body_full(body);
+                    let stream = async_stream::try_stream! {
+                        for (start, len, header) in parts {
+                            yield Frame::data(Bytes::from(header));
+                            file.seek(SeekFrom::Start(start)).await?;
+                            let mut chunks = ReaderStream::with_capacity((&mut file).take(len), BUF_SIZE);
+                            let mut remaining = len;
+                            while let Some(chunk) = chunks.try_next().await? {
+                                remaining -= chunk.len() as u64;
+                                yield Frame::data(chunk);
+                            }
+                            if remaining != 0 { Err(io::Error::from(io::ErrorKind::UnexpectedEof))?; }
+                            yield Frame::data(Bytes::from_static(b"\r\n"));
+                        }
+                        yield Frame::data(Bytes::from(end_marker));
+                    };
+                    *res.body_mut() = StreamBody::new(stream).boxed();
                 }
             } else {
                 *res.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
@@ -1540,6 +1620,7 @@ impl Server {
             allow_delete: self.args.allow_delete && readwrite,
             allow_search: self.args.allow_search,
             allow_archive: self.args.allow_archive,
+            workspace: self.workspace_info(user.as_deref()),
             dir_exists: exist,
             auth: self.args.auth.has_users(),
             user,
@@ -1589,17 +1670,17 @@ impl Server {
     }
 
     async fn guard_root_contained(&self, path: &Path) -> bool {
-        if self.args.allow_symlink {
-            return false;
-        }
         let mut check_path = path.to_path_buf();
-        while !fs::try_exists(&check_path).await.unwrap_or_default() {
-            match check_path.parent() {
-                Some(parent) => check_path = parent.to_path_buf(),
-                None => return true,
+        loop {
+            if let Ok(resolved) = fs::canonicalize(&check_path).await {
+                let relative = resolved.strip_prefix(&self.args.serve_path).ok();
+                return workspace::is_private_path(relative.unwrap_or(&resolved))
+                    || (!self.args.allow_symlink && relative.is_none());
+            }
+            if !check_path.pop() {
+                return true;
             }
         }
-        !self.is_root_contained(check_path.as_path()).await
     }
 
     async fn is_root_contained(&self, path: &Path) -> bool {
@@ -1624,10 +1705,14 @@ impl Server {
         };
 
         let authorization = headers.get(AUTHORIZATION);
-        let guard = self
-            .args
-            .auth
-            .guard(&dest_path, req.method(), authorization, None, false);
+        let guard = self.args.auth.guard(
+            &self.args.serve_path,
+            &dest_path,
+            req.method(),
+            authorization,
+            None,
+            false,
+        );
 
         match guard {
             (_, Some(_)) => {}
@@ -1766,6 +1851,9 @@ impl Server {
         for comp in Path::new(path).components() {
             if let Component::Normal(v) = comp {
                 let v = v.to_string_lossy();
+                if workspace::is_private_name(&v) {
+                    return None;
+                }
                 if cfg!(windows) {
                     let chars: Vec<char> = v.chars().collect();
                     if chars.len() == 2 && chars[1] == ':' && chars[0].is_ascii_alphabetic() {
@@ -1884,6 +1972,7 @@ impl Server {
             name,
             mtime,
             size,
+            parent_allow_upload: None,
         }))
     }
 }
@@ -1904,6 +1993,7 @@ pub struct IndexData {
     pub allow_delete: bool,
     pub allow_search: bool,
     pub allow_archive: bool,
+    workspace: workspace::WorkspaceInfo,
     pub dir_exists: bool,
     pub auth: bool,
     pub user: Option<String>,
@@ -1916,6 +2006,8 @@ pub struct PathItem {
     pub name: String,
     pub mtime: u64,
     pub size: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_allow_upload: Option<bool>,
 }
 
 impl PathItem {
@@ -2107,6 +2199,9 @@ async fn copy_dir(source: &Path, destination: &Path) -> Result<()> {
         fs::create_dir_all(&destination_dir).await?;
         let mut entries = fs::read_dir(&source_dir).await?;
         while let Some(entry) = entries.next_entry().await? {
+            if workspace::is_private_name(&entry.file_name().to_string_lossy()) {
+                continue;
+            }
             let source_path = entry.path();
             let destination_path = destination_dir.join(entry.file_name());
             if entry.file_type().await?.is_dir() {
@@ -2314,54 +2409,40 @@ fn escape_xml_attribute(value: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-async fn zip_dir<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    dir: &Path,
-    access_paths: AccessPaths,
-    hidden: &[String],
-    compression: Compression,
-    follow_symlinks: bool,
-    serve_path: PathBuf,
-    running: Arc<AtomicBool>,
-) -> Result<()> {
-    let hidden = Arc::new(hidden.to_vec());
-    let zip_paths = tokio::task::spawn(collect_dir_entries(
-        access_paths,
-        running,
-        dir.to_path_buf(),
-        hidden,
-        follow_symlinks,
-        serve_path,
-        move |x| x.path().symlink_metadata().is_ok() && x.file_type().is_file(),
-    ))
-    .await?;
-    let mut zip = ZipWriter::new(&mut *writer).with_level(compression);
-    for zip_path in zip_paths.into_iter() {
-        let filename = match zip_path
-            .strip_prefix(dir)
-            .ok()
-            .and_then(|v| v.to_str())
-            .map(|v| v.replace(MAIN_SEPARATOR, "/"))
-        {
-            Some(v) => v,
-            None => continue,
-        };
-        let options = WriterOptions::from_path(&zip_path).await?;
-        let mut file = File::open(&zip_path).await?;
-        let mut entry = zip.append_file(&filename, options).await?;
-        io::copy(&mut file, &mut entry).await?;
-        entry.close().await?;
-    }
-    zip.finalize().await?;
-    Ok(())
-}
-
-fn extract_cache_headers(meta: &Metadata) -> Option<(ETag, LastModified)> {
+fn extract_cache_headers(meta: &Metadata) -> Option<(ETag, Option<LastModified>)> {
     let mtime = meta.modified().ok().or_else(|| meta.created().ok())?;
-    let timestamp = to_timestamp(&mtime);
+    let timestamp = match mtime.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(duration) => duration.as_nanos().to_string(),
+        Err(error) => format!("-{}", error.duration().as_nanos()),
+    };
     let size = meta.len();
-    let etag = format!(r#""{timestamp}-{size}""#).parse::<ETag>().ok()?;
-    let last_modified = LastModified::from(mtime);
+    #[cfg(unix)]
+    let identity = {
+        use std::os::unix::fs::MetadataExt;
+        format!(
+            "{}-{}-{}-{}",
+            meta.dev(),
+            meta.ino(),
+            meta.ctime(),
+            meta.ctime_nsec()
+        )
+    };
+    #[cfg(not(unix))]
+    let identity = meta
+        .created()
+        .ok()
+        .and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map(|value| value.as_nanos())
+        .unwrap_or_default();
+    let etag = format!(r#""{timestamp}-{size}-{identity}""#)
+        .parse::<ETag>()
+        .ok()?;
+    // httpdate can only encode years 1970 through 9999.
+    let last_modified = mtime
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .ok()
+        .filter(|value| value.as_secs() < 253_402_300_800)
+        .map(|_| LastModified::from(mtime));
     Some((etag, last_modified))
 }
 
@@ -2400,20 +2481,15 @@ fn set_content_disposition(res: &mut Response, inline: bool, filename: &str) -> 
     let kind = if inline { "inline" } else { "attachment" };
     let filename: String = filename
         .chars()
-        .map(|ch| {
-            if ch.is_ascii_control() && ch != '\t' {
-                ' '
-            } else {
-                ch
-            }
-        })
+        .map(|ch| if ch.is_ascii_control() { ' ' } else { ch })
         .collect();
+    let quoted_name = filename.replace('\\', "\\\\").replace('"', "\\\"");
     let value = if filename.is_ascii() {
-        HeaderValue::from_str(&format!("{kind}; filename=\"{filename}\"",))?
+        HeaderValue::from_str(&format!("{kind}; filename=\"{quoted_name}\""))?
     } else {
         HeaderValue::from_str(&format!(
             "{kind}; filename=\"{}\"; filename*=UTF-8''{}",
-            filename,
+            quoted_name,
             encode_uri(&filename),
         ))?
     };
@@ -2422,14 +2498,15 @@ fn set_content_disposition(res: &mut Response, inline: bool, filename: &str) -> 
 }
 
 fn is_hidden(hidden: &[String], file_name: &str, is_dir: bool) -> bool {
-    hidden.iter().any(|v| {
-        if is_dir {
-            if let Some(x) = v.strip_suffix('/') {
-                return glob(x, file_name);
+    workspace::is_private_name(file_name)
+        || hidden.iter().any(|v| {
+            if is_dir {
+                if let Some(x) = v.strip_suffix('/') {
+                    return glob(x, file_name);
+                }
             }
-        }
-        glob(v, file_name)
-    })
+            glob(v, file_name)
+        })
 }
 
 fn set_webdav_headers(res: &mut Response) {
@@ -2443,14 +2520,11 @@ fn set_webdav_headers(res: &mut Response) {
         .insert("DAV", HeaderValue::from_static("1, 2, 3"));
 }
 
-async fn get_content_type(path: &Path) -> Result<String> {
+async fn get_content_type(file: &mut fs::File, name: &Path) -> Result<String> {
     let mut buffer: Vec<u8> = vec![];
-    fs::File::open(path)
-        .await?
-        .take(1024)
-        .read_to_end(&mut buffer)
-        .await?;
-    let mime = mime_guess::from_path(path).first();
+    (&mut *file).take(1024).read_to_end(&mut buffer).await?;
+    file.rewind().await?;
+    let mime = mime_guess::from_path(name).first();
     let is_text = content_inspector::inspect(&buffer).is_text();
     let content_type = if is_text {
         let mut detector = chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Allow);
@@ -2481,7 +2555,7 @@ fn parse_upload_offset(headers: &HeaderMap<HeaderValue>, size: u64) -> Result<Op
         return Ok(Some(size));
     }
     // use the first range
-    let ranges = parse_range(value, size).ok_or_else(err)?;
+    let ranges = crate::utils::parse_update_range(value, size).ok_or_else(err)?;
     let (start, _) = ranges.first().ok_or_else(err)?;
     Ok(Some(*start))
 }
@@ -2544,13 +2618,14 @@ where
                 continue;
             }
 
-            if !follow_symlinks
-                && !fs::canonicalize(entry_path)
-                    .await
-                    .ok()
-                    .map(|v| v.starts_with(&serve_path))
-                    .unwrap_or_default()
-            {
+            let allowed = match fs::canonicalize(entry_path).await {
+                Ok(path) => {
+                    !workspace::is_private_path(&path)
+                        && (follow_symlinks || path.starts_with(&serve_path))
+                }
+                Err(_) => false,
+            };
+            if !allowed {
                 // We walked outside the server's root. This could only have
                 // happened if we followed a symlink, and hence we only allow it
                 // if allow_symlink is enabled, otherwise we skip this entry.
