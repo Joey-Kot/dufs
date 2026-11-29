@@ -694,13 +694,55 @@ fn overwriting_an_upload_preserves_existing_modes(
 fn tar_preserves_native_names_and_zip_reports_unsupported_names(
     #[with(&["--allow-archive", "--allow-upload"])] server: TestServer,
 ) -> Result<(), Error> {
+    use rustix::io::Errno;
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
     let client = Client::new();
     let folder = server.path().join("legacy");
     fs::create_dir(&folder)?;
-    let name = OsStr::from_bytes(b"caf\xe9.txt");
-    fs::write(folder.join(name), b"data")?;
+    let raw_name = OsStr::from_bytes(b"caf\xe9.txt");
+    let data = b"data".as_slice();
+    let name = match fs::File::create(folder.join(raw_name)) {
+        Ok(mut file) => {
+            file.write_all(data)?;
+            raw_name
+        }
+        Err(err) => {
+            let errno = Errno::from_io_error(&err);
+            if !matches!(errno, Some(Errno::ILSEQ | Errno::INVAL)) {
+                return Err(err.into());
+            }
+            // This volume rejects the name. It can still receive a TAR made elsewhere.
+            let mut tar = tar::Builder::new(Vec::new());
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(0o644);
+            header.set_size(data.len() as u64);
+            tar.append_data(&mut header, "first.txt", data)?;
+            tar.append_data(&mut header, raw_name, data)?;
+            fs::write(server.path().join("incoming.tar"), tar.into_inner()?)?;
+            let contents = response_json(
+                client
+                    .get(api(&server, "archive-contents?path=/incoming.tar"))
+                    .send()?,
+            )?;
+            assert_eq!(
+                contents["entries"][1]["name"],
+                raw_name.to_string_lossy().as_ref()
+            );
+            let job = archive_job(
+                &server,
+                &client,
+                json!({"operation":"extract","path":"/incoming.tar","destination":"/unpacked"}),
+                None,
+            )?;
+            assert_eq!(job["status"], "error", "{job}");
+            assert!(!server.path().join("unpacked").try_exists()?);
+
+            let unicode = OsStr::new("café.txt");
+            fs::write(folder.join(unicode), data)?;
+            unicode
+        }
+    };
     for (format, filename) in [
         ("zip", "pack.zip"),
         ("tar", "pack.tar"),
@@ -714,7 +756,7 @@ fn tar_preserves_native_names_and_zip_reports_unsupported_names(
             }),
             None,
         )?;
-        if format == "zip" {
+        if format == "zip" && name.to_str().is_none() {
             assert_eq!(job["status"], "error");
             assert!(job["error"].as_str().unwrap().contains("UTF-8"));
             assert!(!server.path().join(filename).exists());
@@ -730,7 +772,7 @@ fn tar_preserves_native_names_and_zip_reports_unsupported_names(
         assert_eq!(job["status"], "complete", "{job}");
         assert_eq!(
             fs::read(server.path().join(format).join("legacy").join(name))?,
-            b"data"
+            data
         );
     }
     Ok(())
@@ -826,11 +868,16 @@ fn restart_reclaims_only_abandoned_workspace_files() -> Result<(), Error> {
         assert_eq!(ready["download"], true, "{ready}");
         #[cfg(target_os = "linux")]
         for fd in fs::read_dir(format!("/proc/{_pid}/fd"))? {
-            if let Ok(path) = fs::read_link(fd?.path()) {
+            use std::os::unix::fs::MetadataExt;
+            let fd = fd?.path();
+            if let Ok(path) = fs::read_link(&fd) {
                 if path.starts_with(state.path()) {
+                    // On casefolded ext4, /proc can append " (deleted)" to a live lease.
+                    let opened = fs::metadata(&fd)?;
+                    let lease = fs::metadata(path.with_file_name("lease"))?;
                     assert_eq!(
-                        path.file_name().unwrap(),
-                        "lease",
+                        (opened.dev(), opened.ino()),
+                        (lease.dev(), lease.ino()),
                         "retained open file {path:?}"
                     );
                 }

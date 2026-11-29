@@ -243,7 +243,7 @@ The upload creation or completion body can include a hexadecimal `sha256` digest
 
 Temporary downloads being generated and those retained for resuming share a 10 GiB limit per instance. Set `--archive-cache-size` in bytes to change it. When the cache is full, Dufs keeps existing downloads available and reports an error for the new job. Archives saved into a shared folder use that folder's storage. Restarting Dufs clears upload sessions and generated download links and reclaims their temporary files. Ordinary files can still be resumed after a restart if their contents and validators are unchanged.
 
-ZIP, TAR and TAR.GZ preserve modification times and ordinary permission bits. On Unix, TAR and TAR.GZ also preserve filenames with non-UTF-8 bytes. ZIP reports an error when a name cannot be encoded. Batch archiving reports any symbolic link in the selection. TAR previews and extraction support Git archives and GNU sparse files.
+ZIP, TAR and TAR.GZ preserve modification times and ordinary permission bits. On Unix filesystems that accept non-UTF-8 filenames, TAR and TAR.GZ preserve the original bytes. If the destination filesystem rejects a member name, extraction fails before publishing the output directory. ZIP reports an error when a name cannot be encoded. Batch archiving reports any symbolic link in the selection. TAR previews and extraction support Git archives and GNU sparse files.
 
 The interface name and its PWA manifest are shared by the instance. Renaming requires `--allow-upload` and write access at the server root. The name persists in the service account's state directory. Set `--state-dir` to a writable persistent location when running in a container.
 
